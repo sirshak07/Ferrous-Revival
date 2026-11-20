@@ -1,0 +1,6 @@
+{
+  "name": "Ferrous Revival",
+  "description": "A relaxing, tactile ASMR metal restoration game where you soak, scrape, brush, and polish weathered relics back to gleaming life.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
