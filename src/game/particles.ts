@@ -122,6 +122,8 @@ export interface DustPuff {
   age: number;
   life: number;
   color: string;
+  midColor: string;
+  outerColor: string;
 }
 
 export interface SmokeWisp {
@@ -358,6 +360,8 @@ export class ParticleSystem {
         age: 0,
         life: 0.65,
         color: '#C76D32',
+        midColor: 'rgba(199, 109, 50, 0.42)',
+        outerColor: 'rgba(199, 109, 50, 0)',
       });
     }
 
@@ -651,6 +655,8 @@ export class ParticleSystem {
     x: number,
     y: number,
     color = 'rgba(182, 92, 40, 1)',
+    midColor = 'rgba(182, 92, 40, 0.42)',
+    outerColor = 'rgba(182, 92, 40, 0)',
   ): void {
     const dp = this.dustPuffs[this.dustPuffHead];
     this.dustPuffHead = (this.dustPuffHead + 1) % MAX_DUST_PUFFS;
@@ -665,6 +671,8 @@ export class ParticleSystem {
     dp.age = 0;
     dp.life = 0.45 + Math.random() * 0.28;
     dp.color = color;
+    dp.midColor = midColor;
+    dp.outerColor = outerColor;
   }
 
   public spawnLaserSmokeWisp(x: number, y: number): void {
@@ -781,6 +789,10 @@ export class ParticleSystem {
 
   public update(dt: number, worldW: number, worldH: number): void {
     const gravity = 820;
+    const drag045 = Math.pow(0.45, dt);
+    const drag040 = Math.pow(0.4, dt);
+    const drag025 = Math.pow(0.25, dt);
+    const drag028 = Math.pow(0.28, dt);
 
     // Update flakes & curls (normal falling OR celebratory party upward evaporation)
     for (let i = 0; i < MAX_FLAKES; i++) {
@@ -805,7 +817,7 @@ export class ParticleSystem {
 
         // Buoyant upward lift + confetti flutter
         f.vy = Math.max(-340, f.vy - 150 * dt);
-        f.vx *= Math.pow(0.45, dt);
+        f.vx *= drag045;
         const flutter =
           Math.sin(f.swirlPhase + f.evapAge * f.swirlFreq) * f.swirlAmp;
         f.x += (f.vx + flutter) * dt;
@@ -821,7 +833,7 @@ export class ParticleSystem {
       if (f.settled) continue;
 
       f.vy += gravity * dt;
-      f.vx *= Math.pow(0.45, dt);
+      f.vx *= drag045;
       f.x = Math.max(this.boardMinX, Math.min(this.boardMaxX, f.x + f.vx * dt));
       f.y += f.vy * dt;
       f.angle += f.vAngle * dt;
@@ -877,7 +889,7 @@ export class ParticleSystem {
         d.shimmer = vis.shimmerIntensity;
 
         d.vy = Math.max(-360, d.vy - 170 * dt);
-        d.vx *= Math.pow(0.4, dt);
+        d.vx *= drag040;
         const flutter =
           Math.sin(d.swirlPhase + d.evapAge * d.swirlFreq) * d.swirlAmp;
         d.x += (d.vx + flutter) * dt;
@@ -892,7 +904,7 @@ export class ParticleSystem {
       if (d.settled) continue;
 
       d.vy += 520 * dt;
-      d.vx *= Math.pow(0.25, dt);
+      d.vx *= drag025;
       d.x = Math.max(this.boardMinX, Math.min(this.boardMaxX, d.x + d.vx * dt));
       d.y += d.vy * dt;
       if (d.y >= d.floorY) {
@@ -923,7 +935,7 @@ export class ParticleSystem {
         continue;
       }
       ls.vy += 190 * dt;
-      ls.vx *= Math.pow(0.28, dt);
+      ls.vx *= drag028;
       ls.x += ls.vx * dt;
       ls.y += ls.vy * dt;
     }
@@ -939,7 +951,7 @@ export class ParticleSystem {
       }
       vm.phase += dt * 7;
       vm.vy = Math.max(-320, vm.vy - 95 * dt);
-      vm.vx *= Math.pow(0.45, dt);
+      vm.vx *= drag045;
       vm.x += (vm.vx + Math.sin(vm.phase) * 28) * dt;
       vm.y += vm.vy * dt;
     }
@@ -977,8 +989,8 @@ export class ParticleSystem {
       }
       dp.x += dp.vx * dt;
       dp.y += dp.vy * dt;
-      dp.vx *= Math.pow(0.25, dt);
-      dp.vy *= Math.pow(0.45, dt);
+      dp.vx *= drag025;
+      dp.vy *= drag045;
     }
 
     // Update laser ablation smoke wisps
@@ -1025,13 +1037,13 @@ export class ParticleSystem {
     // Warm festive party halo around evaporating rising curls/chips
     if (f.shimmer > 0.05) {
       const glowR = f.isCurlStrip ? f.curlRadius * 2.2 : 8.5;
-      const g = ctx.createRadialGradient(0, 0, 0, 0, 0, glowR);
-      g.addColorStop(0, `rgba(255, 224, 148, ${f.shimmer * 0.45})`);
-      g.addColorStop(1, 'rgba(255, 210, 120, 0)');
-      ctx.fillStyle = g;
-      ctx.beginPath();
-      ctx.arc(0, 0, glowR, 0, Math.PI * 2);
-      ctx.fill();
+      const haloSprite = getPartyHaloSprite();
+      if (haloSprite) {
+        ctx.save();
+        ctx.globalAlpha = f.alpha * f.shimmer;
+        ctx.drawImage(haloSprite, -glowR, -glowR, glowR * 2, glowR * 2);
+        ctx.restore();
+      }
     }
 
     if (f.isCurlStrip) {
@@ -1230,8 +1242,8 @@ export class ParticleSystem {
       ctx.globalAlpha = Math.max(0, alpha);
       const g = ctx.createRadialGradient(dp.x, dp.y, 1, dp.x, dp.y, rad);
       g.addColorStop(0, dp.color);
-      g.addColorStop(0.55, 'rgba(182, 92, 42, 0.42)');
-      g.addColorStop(1, 'rgba(182, 92, 42, 0)');
+      g.addColorStop(0.55, dp.midColor);
+      g.addColorStop(1, dp.outerColor);
       ctx.fillStyle = g;
       ctx.beginPath();
       ctx.arc(dp.x, dp.y, rad, 0, Math.PI * 2);
@@ -1240,6 +1252,7 @@ export class ParticleSystem {
     }
 
     // Polish sparkles + multi-ray specular glints
+    const sparkleSprite = getSparkleGlowSprite();
     for (let i = 0; i < MAX_SPARKLES; i++) {
       const s = this.sparkles[i];
       if (!s.active) continue;
@@ -1251,13 +1264,10 @@ export class ParticleSystem {
       ctx.scale(scale, scale);
       ctx.globalAlpha = scale * 0.94;
 
-      const glow = ctx.createRadialGradient(0, 0, 0, 0, 0, s.size * 1.15);
-      glow.addColorStop(0, 'rgba(255, 252, 232, 0.72)');
-      glow.addColorStop(1, 'rgba(255, 240, 190, 0)');
-      ctx.fillStyle = glow;
-      ctx.beginPath();
-      ctx.arc(0, 0, s.size * 1.15, 0, Math.PI * 2);
-      ctx.fill();
+      const glowR = s.size * 1.15;
+      if (sparkleSprite) {
+        ctx.drawImage(sparkleSprite, -glowR, -glowR, glowR * 2, glowR * 2);
+      }
 
       ctx.fillStyle = '#FFFDF6';
       ctx.beginPath();
@@ -1277,21 +1287,24 @@ export class ParticleSystem {
     }
 
     // Laser smoke wisps rising from vaporized oxide spots
+    const smokeSprite = getSmokeWispSprite();
     for (let i = 0; i < MAX_SMOKE_WISPS; i++) {
       const sw = this.smokeWisps[i];
       if (!sw.active) continue;
       const t = sw.age / sw.life;
       const alpha = Math.sin(t * Math.PI) * 0.36;
+      if (alpha <= 0) continue;
       ctx.save();
-      ctx.globalAlpha = Math.max(0, alpha);
-      const sg = ctx.createRadialGradient(sw.x, sw.y, 1, sw.x, sw.y, sw.radius);
-      sg.addColorStop(0, 'rgba(235, 224, 212, 0.68)');
-      sg.addColorStop(0.55, 'rgba(180, 174, 168, 0.35)');
-      sg.addColorStop(1, 'rgba(160, 156, 152, 0)');
-      ctx.fillStyle = sg;
-      ctx.beginPath();
-      ctx.arc(sw.x, sw.y, sw.radius, 0, Math.PI * 2);
-      ctx.fill();
+      ctx.globalAlpha = alpha;
+      if (smokeSprite) {
+        ctx.drawImage(
+          smokeSprite,
+          sw.x - sw.radius,
+          sw.y - sw.radius,
+          sw.radius * 2,
+          sw.radius * 2,
+        );
+      }
       ctx.restore();
     }
 
@@ -1320,14 +1333,69 @@ export class ParticleSystem {
 
   public renderAmbientDust(ctx: CanvasRenderingContext2D): void {
     ctx.save();
+    ctx.fillStyle = '#FFF2D6';
     for (let i = 0; i < this.ambient.length; i++) {
       const m = this.ambient[i];
       ctx.globalAlpha = m.alpha * (0.7 + 0.3 * Math.sin(m.phase));
-      ctx.fillStyle = '#FFF2D6';
       ctx.beginPath();
       ctx.arc(m.x, m.y, m.r, 0, Math.PI * 2);
       ctx.fill();
     }
     ctx.restore();
   }
+}
+
+let _sparkleGlowSprite: HTMLCanvasElement | null = null;
+let _smokeWispSprite: HTMLCanvasElement | null = null;
+let _partyHaloSprite: HTMLCanvasElement | null = null;
+
+function createRadialSprite(
+  size: number,
+  stops: [number, string][],
+): HTMLCanvasElement | null {
+  if (typeof document === 'undefined') return null;
+  const c = document.createElement('canvas');
+  c.width = size;
+  c.height = size;
+  const gCtx = c.getContext('2d');
+  if (!gCtx) return null;
+  const r = size * 0.5;
+  const grad = gCtx.createRadialGradient(r, r, 0, r, r, r);
+  for (const [offset, color] of stops) {
+    grad.addColorStop(offset, color);
+  }
+  gCtx.fillStyle = grad;
+  gCtx.fillRect(0, 0, size, size);
+  return c;
+}
+
+function getSparkleGlowSprite(): HTMLCanvasElement | null {
+  if (!_sparkleGlowSprite) {
+    _sparkleGlowSprite = createRadialSprite(96, [
+      [0, 'rgba(255, 252, 232, 0.72)'],
+      [1, 'rgba(255, 240, 190, 0)'],
+    ]);
+  }
+  return _sparkleGlowSprite;
+}
+
+function getSmokeWispSprite(): HTMLCanvasElement | null {
+  if (!_smokeWispSprite) {
+    _smokeWispSprite = createRadialSprite(96, [
+      [0, 'rgba(235, 224, 212, 0.68)'],
+      [0.55, 'rgba(180, 174, 168, 0.35)'],
+      [1, 'rgba(160, 156, 152, 0)'],
+    ]);
+  }
+  return _smokeWispSprite;
+}
+
+function getPartyHaloSprite(): HTMLCanvasElement | null {
+  if (!_partyHaloSprite) {
+    _partyHaloSprite = createRadialSprite(64, [
+      [0, 'rgba(255, 224, 148, 0.45)'],
+      [1, 'rgba(255, 210, 120, 0)'],
+    ]);
+  }
+  return _partyHaloSprite;
 }

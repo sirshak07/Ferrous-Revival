@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { RestorationCanvas } from './components/RestorationCanvas';
-import { TitleOverlay } from './components/TitleOverlay';
 import { WorkbenchHud } from './components/WorkbenchHud';
 import { PauseModal, VictoryModal } from './components/WorkshopModals';
 import { SoundtrackPlayer } from './game/audioEngine';
@@ -14,13 +13,6 @@ import {
   type RunSummary,
   type ToolId,
 } from './game/types';
-
-export interface WrongToolHintState {
-  message: string;
-  recommendedTool: ToolId;
-  x: number;
-  y: number;
-}
 
 export type OnboardingStep = 0 | 1 | 2 | 'done';
 
@@ -41,12 +33,6 @@ const INITIAL_PROGRESS: RestorationProgress = {
   isComplete: false,
 };
 
-function checkAutostartParam(): boolean {
-  if (typeof window === 'undefined') return false;
-  const params = new URLSearchParams(window.location.search);
-  return params.get('autostart') === '1';
-}
-
 function readInitialOnboardingStep(): OnboardingStep {
   if (typeof window === 'undefined') return 'done';
   try {
@@ -58,11 +44,30 @@ function readInitialOnboardingStep(): OnboardingStep {
   }
 }
 
+function getInitialObjectId(): ObjectId {
+  if (typeof window === 'undefined') return 'wrench';
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const levelParam = params.get('level');
+    if (levelParam) {
+      const levelNum = Number(levelParam);
+      const matched = RELICS.find((r) => r.level === levelNum);
+      if (matched) return matched.id;
+    }
+    const objParam = params.get('object');
+    if (objParam) {
+      const matched = RELICS.find((r) => r.id === objParam);
+      if (matched) return matched.id;
+    }
+  } catch {
+    // ignore URL parsing errors
+  }
+  return 'wrench';
+}
+
 export default function App() {
-  const [phase, setPhase] = useState<GamePhase>(() =>
-    checkAutostartParam() ? 'playing' : 'title',
-  );
-  const [objectId, setObjectId] = useState<ObjectId>('wrench');
+  const [phase, setPhase] = useState<GamePhase>('playing');
+  const [objectId, setObjectId] = useState<ObjectId>(getInitialObjectId);
   const [activeTool, setActiveTool] = useState<ToolId>('lemon');
   const [muted, setMuted] = useState(false);
   const [resetNonce, setResetNonce] = useState(0);
@@ -71,7 +76,7 @@ export default function App() {
   const [progress, setProgress] = useState<RestorationProgress>(INITIAL_PROGRESS);
   const [displayPercent, setDisplayPercent] = useState(0);
   const [usedTools, setUsedTools] = useState<Partial<Record<ToolId, boolean>>>({});
-  const [wrongToolHint, setWrongToolHint] = useState<WrongToolHintState | null>(null);
+  const [recommendedTool, setRecommendedTool] = useState<ToolId | null>(null);
   const [onboardingStep, setOnboardingStep] = useState<OnboardingStep>(
     readInitialOnboardingStep,
   );
@@ -81,7 +86,6 @@ export default function App() {
   const elapsedRef = useRef(0);
   const lastTickRef = useRef<number | null>(null);
   const soundtrackRef = useRef<SoundtrackPlayer | null>(null);
-  const wrongHintTimerRef = useRef<number | null>(null);
   const displayPercentRef = useRef(0);
   const targetRawRef = useRef(0);
 
@@ -92,9 +96,6 @@ export default function App() {
   useEffect(() => {
     return () => {
       soundtrackRef.current?.dispose();
-      if (wrongHintTimerRef.current !== null) {
-        window.clearTimeout(wrongHintTimerRef.current);
-      }
     };
   }, []);
 
@@ -138,14 +139,10 @@ export default function App() {
     };
   }, [progress.rawPercent, progress.isComplete]);
 
-  // Clear wrong-tool toast when player switches to another tool
+  // Clear Level 1 tool recommendation fade when player switches tools, changes level, or completes
   useEffect(() => {
-    setWrongToolHint(null);
-    if (wrongHintTimerRef.current !== null) {
-      window.clearTimeout(wrongHintTimerRef.current);
-      wrongHintTimerRef.current = null;
-    }
-  }, [activeTool]);
+    setRecommendedTool(null);
+  }, [activeTool, objectId, progress.isComplete]);
 
   // Unlock background soundtrack smoothly on the first user interaction
   useEffect(() => {
@@ -210,7 +207,7 @@ export default function App() {
     setDisplayPercent(0);
     setActiveSide(1);
     setUsedTools({});
-    setWrongToolHint(null);
+    setRecommendedTool(null);
     setSummary(null);
     setActiveTool('lemon');
     setResetNonce((n) => n + 1);
@@ -225,7 +222,7 @@ export default function App() {
     setDisplayPercent(0);
     setActiveSide(1);
     setUsedTools({});
-    setWrongToolHint(null);
+    setRecommendedTool(null);
     setSummary(null);
     setResetNonce((n) => n + 1);
     setPhase('playing');
@@ -237,31 +234,30 @@ export default function App() {
 
   const handleToolSuccess = useCallback((tool: ToolId) => {
     setUsedTools((prev) => (prev[tool] ? prev : { ...prev, [tool]: true }));
-    setOnboardingStep((prev) => {
-      if (prev === 0 && tool === 'lemon') return 1;
-      if (prev === 1 && tool === 'razor') return 2;
-      if (prev === 2 && tool === 'brush') {
-        try {
-          window.localStorage.setItem(ONBOARDING_STORAGE_KEY, '1');
-        } catch {
-          // ignore storage unavailability
-        }
-        return 'done';
-      }
-      return prev;
-    });
   }, []);
 
-  const handleWrongToolFeedback = useCallback((event: WrongToolHintState) => {
-    setWrongToolHint(event);
-    if (wrongHintTimerRef.current !== null) {
-      window.clearTimeout(wrongHintTimerRef.current);
-    }
-    wrongHintTimerRef.current = window.setTimeout(() => {
-      setWrongToolHint(null);
-      wrongHintTimerRef.current = null;
-    }, 1900);
-  }, []);
+  const handleRecommendedTool = useCallback(
+    (tool: ToolId, completedTool?: ToolId) => {
+      if (objectId !== 'wrench') return;
+      setRecommendedTool(tool);
+      if (completedTool) {
+        setOnboardingStep((prev) => {
+          if (completedTool === 'lemon' && prev === 0) return 1;
+          if (completedTool === 'razor' && (prev === 0 || prev === 1)) return 2;
+          if (completedTool === 'brush' && prev !== 'done') {
+            try {
+              window.localStorage.setItem(ONBOARDING_STORAGE_KEY, '1');
+            } catch {
+              // ignore storage unavailability
+            }
+            return 'done';
+          }
+          return prev;
+        });
+      }
+    },
+    [objectId],
+  );
 
   const handleStrokeIncrement = useCallback(() => {
     strokesRef.current += 1;
@@ -280,22 +276,15 @@ export default function App() {
   }, [objectId]);
 
   const handleNextRelic = useCallback(() => {
-    const next: ObjectId = objectId === 'wrench' ? 'bell' : 'wrench';
+    const idx = RELICS.findIndex((r) => r.id === objectId);
+    const next = RELICS[(idx + 1) % RELICS.length].id;
     startRestoration(next);
   }, [objectId, startRestoration]);
 
-  // Global keyboard shortcuts (Enter/Space on Title, 1-5 Tools, F Flip, M Mute, R Reset, Esc/P Pause)
+  // Global keyboard shortcuts (1-5 Tools, F Flip, M Mute, R Reset, Esc/P Pause)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.repeat) return;
-
-      if (phase === 'title') {
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault();
-          startRestoration();
-        }
-        return;
-      }
 
       if (e.key === 'Escape' || e.key === 'p' || e.key === 'P') {
         if (phase === 'playing') {
@@ -332,7 +321,7 @@ export default function App() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [phase, startRestoration, handleRestartCurrent, handleFlipObject]);
+  }, [phase, handleRestartCurrent, handleFlipObject]);
 
   return (
     <main
@@ -350,14 +339,10 @@ export default function App() {
         onProgressChange={setProgress}
         onActiveSideChange={setActiveSide}
         onToolSuccess={handleToolSuccess}
-        onWrongToolFeedback={handleWrongToolFeedback}
+        onRecommendedTool={handleRecommendedTool}
         onStrokeIncrement={handleStrokeIncrement}
         onCelebrationComplete={handleCelebrationComplete}
       />
-
-      {phase === 'title' && (
-        <TitleOverlay onStart={() => startRestoration()} />
-      )}
 
       {(phase === 'playing' || phase === 'paused' || phase === 'victory') && (
         <WorkbenchHud
@@ -368,7 +353,7 @@ export default function App() {
           displayPercent={displayPercent}
           activeSide={activeSide}
           usedTools={usedTools}
-          wrongToolHint={wrongToolHint}
+          recommendedTool={recommendedTool}
           onboardingStep={onboardingStep}
           muted={muted}
           onSelectTool={setActiveTool}
@@ -376,6 +361,7 @@ export default function App() {
           onToggleMute={() => setMuted((m) => !m)}
           onPause={() => setPhase('paused')}
           onReset={handleRestartCurrent}
+          onSelectLevel={(id) => startRestoration(id)}
         />
       )}
 
@@ -385,10 +371,6 @@ export default function App() {
           percent={progress.percent}
           onResume={() => setPhase('playing')}
           onRestart={handleRestartCurrent}
-          onTitle={() => {
-            setResetNonce((n) => n + 1);
-            setPhase('title');
-          }}
         />
       )}
 

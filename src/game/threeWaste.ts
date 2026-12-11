@@ -1,5 +1,8 @@
 import * as THREE from 'three';
-import { computeWasteEvaporationVisual } from './restorationLogic';
+import {
+  computeLinearWasteRgb,
+  computeWasteEvaporationVisual,
+} from './restorationLogic';
 
 interface WasteCurlInstance {
   active: boolean;
@@ -129,13 +132,15 @@ export class Waste3DSystem {
 
     const scrapMat = new THREE.MeshStandardMaterial({
       color: 0xffffff,
-      roughness: 0.84,
-      metalness: 0.08,
+      roughness: 0.92,
+      metalness: 0.03,
+      envMapIntensity: 0.56,
     });
     const dustMat = new THREE.MeshStandardMaterial({
       color: 0xffffff,
-      roughness: 0.92,
-      metalness: 0.04,
+      roughness: 0.95,
+      metalness: 0.02,
+      envMapIntensity: 0.56,
     });
 
     const curlGeo = create3DCurlGeometry();
@@ -255,6 +260,18 @@ export class Waste3DSystem {
     if (this.dustMesh.instanceColor) this.dustMesh.instanceColor.needsUpdate = true;
   }
 
+  public setBoardBounds(
+    boardMinX: number,
+    boardMaxX: number,
+    boardMinZ: number,
+    boardMaxZ: number,
+  ): void {
+    this.boardMinX = boardMinX;
+    this.boardMaxX = boardMaxX;
+    this.boardMinZ = boardMinZ;
+    this.boardMaxZ = boardMaxZ;
+  }
+
   public clear(): void {
     _dummy.scale.setScalar(0);
     _dummy.updateMatrix();
@@ -304,7 +321,8 @@ export class Waste3DSystem {
     c.vry = (Math.random() - 0.5) * 10;
     c.vrz = (Math.random() - 0.5) * 10;
     c.scale = 0.95 + Math.random() * 0.55;
-    c.baseColor.setRGB((r * 0.58) / 255, (g * 0.54) / 255, (b * 0.50) / 255);
+    const lin = computeLinearWasteRgb(r, g, b);
+    c.baseColor.setRGB(lin.r, lin.g, lin.b);
   }
 
   public spawnRustFlake(
@@ -332,7 +350,8 @@ export class Waste3DSystem {
     f.vry = (Math.random() - 0.5) * 12;
     f.vrz = (Math.random() - 0.5) * 12;
     f.scale = 0.9 + Math.random() * 0.65;
-    f.baseColor.setRGB((r * 0.56) / 255, (g * 0.52) / 255, (b * 0.48) / 255);
+    const lin = computeLinearWasteRgb(r, g, b);
+    f.baseColor.setRGB(lin.r, lin.g, lin.b);
   }
 
   public spawnBrushDust(
@@ -355,7 +374,8 @@ export class Waste3DSystem {
     d.vy = 0.45 + Math.random() * 0.9;
     d.vz = 1.25 + Math.random() * 1.55;
     d.scale = 0.8 + Math.random() * 0.65;
-    d.baseColor.setRGB((r * 0.60) / 255, (g * 0.56) / 255, (b * 0.52) / 255);
+    const lin = computeLinearWasteRgb(r, g, b);
+    d.baseColor.setRGB(lin.r, lin.g, lin.b);
   }
 
   public triggerCelebration(): number {
@@ -408,6 +428,10 @@ export class Waste3DSystem {
     onPartySparkle?: (worldX: number, worldY: number, worldZ: number) => void,
   ): boolean {
     const gravity = -12.5;
+    const evapCurlDrag = Math.pow(0.45, dt);
+    const fallCurlDrag = Math.pow(0.55, dt);
+    const evapDustDrag = Math.pow(0.42, dt);
+    const fallDustDrag = Math.pow(0.45, dt);
     let changed = false;
 
     const stepScrapList = (
@@ -438,8 +462,8 @@ export class Waste3DSystem {
           const vis = computeWasteEvaporationVisual(t);
           const sc = p.startScale * vis.scaleFactor;
           p.vy = Math.min(3.8, p.vy + 1.45 * dt);
-          p.vx *= Math.pow(0.45, dt);
-          p.vz *= Math.pow(0.45, dt);
+          p.vx *= evapCurlDrag;
+          p.vz *= evapCurlDrag;
           const swirlX = Math.sin(p.swirlPhase + p.evapAge * p.swirlFreq) * p.swirlAmp;
           const swirlZ = Math.cos(p.swirlPhase + p.evapAge * p.swirlFreq) * p.swirlAmp * 0.7;
 
@@ -469,8 +493,8 @@ export class Waste3DSystem {
 
         changed = true;
         p.vy += gravity * dt;
-        p.vx *= Math.pow(0.55, dt);
-        p.vz *= Math.pow(0.55, dt);
+        p.vx *= fallCurlDrag;
+        p.vz *= fallCurlDrag;
 
         p.x = Math.max(this.boardMinX, Math.min(this.boardMaxX, p.x + p.vx * dt));
         p.y += p.vy * dt;
@@ -541,8 +565,8 @@ export class Waste3DSystem {
         const vis = computeWasteEvaporationVisual(t);
         const sc = d.startScale * vis.scaleFactor;
         d.vy = Math.min(4.0, d.vy + 1.6 * dt);
-        d.vx *= Math.pow(0.42, dt);
-        d.vz *= Math.pow(0.42, dt);
+        d.vx *= evapDustDrag;
+        d.vz *= evapDustDrag;
         const swirlX = Math.sin(d.swirlPhase + d.evapAge * d.swirlFreq) * d.swirlAmp;
         const swirlZ = Math.cos(d.swirlPhase + d.evapAge * d.swirlFreq) * d.swirlAmp * 0.7;
         d.x += (d.vx + swirlX) * dt;
@@ -568,8 +592,8 @@ export class Waste3DSystem {
 
       changed = true;
       d.vy += gravity * 0.82 * dt;
-      d.vx *= Math.pow(0.45, dt);
-      d.vz *= Math.pow(0.45, dt);
+      d.vx *= fallDustDrag;
+      d.vz *= fallDustDrag;
       d.x = Math.max(this.boardMinX, Math.min(this.boardMaxX, d.x + d.vx * dt));
       d.y += d.vy * dt;
       d.z = Math.max(this.boardMinZ + 0.95, Math.min(this.boardMaxZ, d.z + d.vz * dt));

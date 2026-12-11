@@ -61,22 +61,43 @@ export function makeNoise2D(seed: number, gridSize = 64) {
   for (let i = 0; i < table.length; i++) {
     table[i] = rand();
   }
+  const isPow2 = (gridSize & (gridSize - 1)) === 0;
+  const mask = gridSize - 1;
   return (x: number, y: number): number => {
-    const gx = ((x % gridSize) + gridSize) % gridSize;
-    const gy = ((y % gridSize) + gridSize) % gridSize;
-    const x0 = Math.floor(gx);
-    const y0 = Math.floor(gy);
-    const x1 = (x0 + 1) % gridSize;
-    const y1 = (y0 + 1) % gridSize;
-    const sx = gx - x0;
-    const sy = gy - y0;
+    let x0: number;
+    let y0: number;
+    let x1: number;
+    let y1: number;
+    let sx: number;
+    let sy: number;
+    if (isPow2) {
+      const fx = Math.floor(x);
+      const fy = Math.floor(y);
+      sx = x - fx;
+      sy = y - fy;
+      x0 = fx & mask;
+      y0 = fy & mask;
+      x1 = (x0 + 1) & mask;
+      y1 = (y0 + 1) & mask;
+    } else {
+      const gx = ((x % gridSize) + gridSize) % gridSize;
+      const gy = ((y % gridSize) + gridSize) % gridSize;
+      x0 = Math.floor(gx);
+      y0 = Math.floor(gy);
+      x1 = (x0 + 1) % gridSize;
+      y1 = (y0 + 1) % gridSize;
+      sx = gx - x0;
+      sy = gy - y0;
+    }
     const ux = sx * sx * (3 - 2 * sx);
     const uy = sy * sy * (3 - 2 * sy);
 
-    const v00 = table[y0 * gridSize + x0];
-    const v10 = table[y0 * gridSize + x1];
-    const v01 = table[y1 * gridSize + x0];
-    const v11 = table[y1 * gridSize + x1];
+    const row0 = y0 * gridSize;
+    const row1 = y1 * gridSize;
+    const v00 = table[row0 + x0];
+    const v10 = table[row0 + x1];
+    const v01 = table[row1 + x0];
+    const v11 = table[row1 + x1];
 
     const ix0 = v00 + (v10 - v00) * ux;
     const ix1 = v01 + (v11 - v01) * ux;
@@ -131,12 +152,19 @@ export function hash2(ix: number, iy: number, seed: number): number {
   return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
 }
 
-/** Lightweight Worley / Voronoi F1 & edge metric for fractured flaky rust scales */
-export function cellFlake(
+export interface CellFlakeResult {
+  f1: number;
+  edge: number;
+  cellVal: number;
+}
+
+/** Zero-allocation Worley / Voronoi F1 & edge metric for fractured flaky rust scales */
+export function cellFlakeInto(
   x: number,
   y: number,
   seed: number,
-): { f1: number; edge: number; cellVal: number } {
+  out: CellFlakeResult,
+): void {
   const gx = Math.floor(x);
   const gy = Math.floor(y);
   let d1 = 9;
@@ -161,7 +189,20 @@ export function cellFlake(
       }
     }
   }
-  return { f1: Math.min(1, d1), edge: Math.min(1, d2 - d1), cellVal: bestVal };
+  out.f1 = Math.min(1, d1);
+  out.edge = Math.min(1, d2 - d1);
+  out.cellVal = bestVal;
+}
+
+/** Lightweight Worley / Voronoi F1 & edge metric for fractured flaky rust scales */
+export function cellFlake(
+  x: number,
+  y: number,
+  seed: number,
+): CellFlakeResult {
+  const out: CellFlakeResult = { f1: 0, edge: 0, cellVal: 0.5 };
+  cellFlakeInto(x, y, seed, out);
+  return out;
 }
 
 export function createCanvas(w: number, h: number): HTMLCanvasElement {
@@ -1056,7 +1097,19 @@ export function buildObjectLayerPack(id: ObjectId): ObjectLayerPack {
   const crustImg = crustCtx.createImageData(w, h);
   const softImg = softCtx.createImageData(w, h);
 
-  const seedBase = id === 'wrench' ? 731 : 1492;
+  const seedMap: Record<ObjectId, number> = {
+    wrench: 731,
+    bell: 1492,
+    bolt: 2153,
+    handpump: 3089,
+    bicycle: 4217,
+    padlock: 5381,
+    saw: 6197,
+    gearbox: 7451,
+    lantern: 8623,
+    vise: 9547,
+  };
+  const seedBase = seedMap[id];
   const nTarnish = makeNoise2D(seedBase + 11, 64);
   const nMed = makeNoise2D(seedBase + 29, 64);
   const nCrust = makeNoise2D(seedBase + 53, 64);
@@ -1099,11 +1152,11 @@ export function buildObjectLayerPack(id: ObjectId): ObjectLayerPack {
       const isBorder = nL < 120 || nR < 120 || nU < 120 || nD < 120;
       const rimShade = isBorder ? -18 : 0;
 
-      // 1. Tarnish & mottled dark oxide patina underneath rust
-      tarnishImg.data[pIdx] = Math.max(24, Math.round(70 + fT * 36 + fineNoise * 16 + rimShade * 0.5));
-      tarnishImg.data[pIdx + 1] = Math.max(20, Math.round(56 + fT * 28 + fineNoise * 12 + rimShade * 0.4));
-      tarnishImg.data[pIdx + 2] = Math.max(16, Math.round(44 + fT * 22 + fineNoise * 10 + rimShade * 0.3));
-      tarnishImg.data[pIdx + 3] = Math.round((196 + fT * 48) * (alpha / 255));
+      // 1. Low-opacity warm brownish oxidation film (remains visibly faint until final Polish)
+      tarnishImg.data[pIdx] = Math.max(66, Math.round(114 + fT * 26 + fineNoise * 12 + rimShade * 0.4));
+      tarnishImg.data[pIdx + 1] = Math.max(32, Math.round(58 + fT * 16 + fineNoise * 8 + rimShade * 0.3));
+      tarnishImg.data[pIdx + 2] = Math.max(10, Math.round(18 + fT * 8 + fineNoise * 5 + rimShade * 0.2));
+      tarnishImg.data[pIdx + 3] = Math.round((84 + fT * 28) * (alpha / 255));
 
       // 2. Medium granular iron-oxide rust (vibrant terracotta-orange + crisp mineral speckles)
       const hMed =
@@ -1326,6 +1379,20 @@ export interface CorrosionAtlasResult {
   mediumRustCanvas: HTMLCanvasElement;
   heavyCrustCanvas: HTMLCanvasElement;
   softenedCrustCanvas: HTMLCanvasElement;
+  medBumpData: Uint8Array;
+  crustBumpData: Uint8Array;
+  silAlpha: Uint8Array;
+  tarnishData: Uint8ClampedArray;
+  medData: Uint8ClampedArray;
+  crustData: Uint8ClampedArray;
+  dotsData: Uint8ClampedArray;
+}
+
+export interface CorrosionGenerationOptions {
+  crustThresholdOffset?: number;
+  rustDensityBoost?: number;
+  tarnishAlphaBoost?: number;
+  heavyMask?: Uint8Array;
 }
 
 /**
@@ -1338,16 +1405,26 @@ export function generateCorrosionLayersForSilhouette(
   seedBase: number,
   dotCount = 240,
   heavySurfaceCanvas?: HTMLCanvasElement,
+  options?: CorrosionGenerationOptions,
 ): CorrosionAtlasResult {
+  const crustThresholdOffset = options?.crustThresholdOffset ?? 0;
+  const rustDensityBoost = options?.rustDensityBoost ?? 0;
+  const tarnishAlphaBoost = options?.tarnishAlphaBoost ?? 0;
+  const precomputedHeavyMask = options?.heavyMask;
   const w = silhouetteCanvas.width;
   const h = silhouetteCanvas.height;
   const silCtx = silhouetteCanvas.getContext('2d', { willReadFrequently: true })!;
   const silData = silCtx.getImageData(0, 0, w, h).data;
-  const heavyData = heavySurfaceCanvas
-    ? heavySurfaceCanvas
-        .getContext('2d', { willReadFrequently: true })!
-        .getImageData(0, 0, w, h).data
-    : null;
+  const silAlpha = new Uint8Array(w * h);
+  for (let i = 0; i < silAlpha.length; i++) {
+    silAlpha[i] = silData[i * 4 + 3];
+  }
+  const heavyData =
+    !precomputedHeavyMask && heavySurfaceCanvas
+      ? heavySurfaceCanvas
+          .getContext('2d', { willReadFrequently: true })!
+          .getImageData(0, 0, w, h).data
+      : null;
 
   const blackDotsCanvas = createCanvas(w, h);
   const tarnishCanvas = createCanvas(w, h);
@@ -1374,15 +1451,25 @@ export function generateCorrosionLayersForSilhouette(
 
   const medHeight = new Float32Array(w * h);
   const crustHeight = new Float32Array(w * h);
+  const medBumpData = new Uint8Array(w * h);
+  const crustBumpData = new Uint8Array(w * h);
+
+  const flakesLarge: CellFlakeResult = { f1: 0, edge: 0, cellVal: 0.5 };
+  const flakesMed: CellFlakeResult = { f1: 0, edge: 0, cellVal: 0.5 };
+  const flakesFine: CellFlakeResult = { f1: 0, edge: 0, cellVal: 0.5 };
 
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
       const idx = y * w + x;
-      const pIdx = idx * 4;
-      const alpha = silData[pIdx + 3];
+      const alpha = silAlpha[idx];
       if (alpha < 20) continue;
+      const pIdx = idx * 4;
 
-      const isHeavySurface = heavyData ? heavyData[pIdx + 3] > 128 : true;
+      const isHeavySurface = precomputedHeavyMask
+        ? precomputedHeavyMask[idx] === 1
+        : heavyData
+          ? heavyData[pIdx + 3] > 128
+          : true;
 
       const wxOff = (fbm(nWarp, x * 0.055, y * 0.055, 3) - 0.5) * 24;
       const wyOff = (fbm(nWarp, x * 0.055 + 19.3, y * 0.055 + 7.1, 3) - 0.5) * 24;
@@ -1390,15 +1477,20 @@ export function generateCorrosionLayersForSilhouette(
       const wy = y + wyOff;
 
       const fT = fbm(nTarnish, x * 0.042, y * 0.042, 3);
-      const fM = fbm(nMed, wx * 0.082, wy * 0.082, 4);
+      const fM = fbm(nMed, wx * 0.072, wy * 0.072, 4);
       const rM = ridgedFbm(nMed, wx * 0.145, wy * 0.145, 3);
-      const fC = fbm(nCrust, wx * 0.068, wy * 0.068, 4);
-      const rC = ridgedFbm(nCrust, wx * 0.14, wy * 0.14, 3);
-      const flakesLarge = cellFlake(wx * 0.075, wy * 0.075, seedBase + 131);
-      const flakesFine = cellFlake(x * 0.21 + wxOff * 0.22, y * 0.21 + wyOff * 0.22, seedBase + 179);
+      const fC = fbm(nCrust, wx * 0.056, wy * 0.056, 4);
+      const rC = ridgedFbm(nCrust, wx * 0.135, wy * 0.135, 3);
+      const fOchre = fbm(nMed, wx * 0.095 + 31.4, wy * 0.095 + 17.8, 3);
+      const fChalk = fbm(nCrust, x * 0.11 + 8.3, y * 0.11 + 22.1, 3);
+      cellFlakeInto(wx * 0.058, wy * 0.058, seedBase + 131, flakesLarge);
+      cellFlakeInto(wx * 0.135 + 4.1, wy * 0.135 + 9.7, seedBase + 157, flakesMed);
+      cellFlakeInto(x * 0.28 + wxOff * 0.25, y * 0.28 + wyOff * 0.25, seedBase + 179, flakesFine);
 
       const grit = hash2(x, y, seedBase + 223);
-      const fineNoise = nSpeck(x * 0.34, y * 0.34);
+      const microGrit = hash2(x * 2 + 1, y * 2 + 3, seedBase + 307);
+      const fineNoise = nSpeck(x * 0.42, y * 0.42);
+      const grainNoise = nSpeck(x * 0.88 + 5.1, y * 0.88 + 11.7);
 
       const nL = x > 2 ? silData[(y * w + (x - 3)) * 4 + 3] : 0;
       const nR = x < w - 3 ? silData[(y * w + (x + 3)) * 4 + 3] : 0;
@@ -1407,99 +1499,216 @@ export function generateCorrosionLayersForSilhouette(
       const isBorder = nL < 120 || nR < 120 || nU < 120 || nD < 120;
       const rimShade = isBorder ? -12 : 0;
 
-      // 1. Tarnish patina, micro-pits, and subtle edge wear patina
-      const pitDark = grit < 0.045 && fineNoise < 0.42 ? -14 : 0;
-      const edgeWearTarnish = isBorder ? -26 : 0;
-      tarnishImg.data[pIdx] = Math.max(16, Math.round(44 + fT * 26 + fineNoise * 12 + rimShade * 0.4 + pitDark));
-      tarnishImg.data[pIdx + 1] = Math.max(12, Math.round(34 + fT * 20 + fineNoise * 9 + rimShade * 0.3 + pitDark * 0.8));
-      tarnishImg.data[pIdx + 2] = Math.max(9, Math.round(26 + fT * 15 + fineNoise * 7 + rimShade * 0.25 + pitDark * 0.6));
+      // 1. Low-opacity warm brownish film (remains visible after scraping, brushing & lasering until final Polish)
+      const pitDark = grit < 0.045 && fineNoise < 0.42 ? -10 : 0;
+      const edgeWearTarnish = isBorder ? -12 : 0;
+      tarnishImg.data[pIdx] = Math.max(64, Math.round(118 + fT * 26 + fineNoise * 12 + rimShade * 0.35 + pitDark));
+      tarnishImg.data[pIdx + 1] = Math.max(32, Math.round(60 + fT * 16 + fineNoise * 8 + rimShade * 0.25 + pitDark * 0.6));
+      tarnishImg.data[pIdx + 2] = Math.max(10, Math.round(18 + fT * 8 + fineNoise * 5 + rimShade * 0.2 + pitDark * 0.4));
       const tarnishAlphaBase = Math.max(
-        90,
-        (isHeavySurface ? 208 + fT * 42 : 168 + fT * 34) + edgeWearTarnish,
+        56,
+        Math.min(
+          168,
+          (isHeavySurface ? 86 + fT * 30 : 68 + fT * 22) + edgeWearTarnish + tarnishAlphaBoost,
+        ),
       );
       tarnishImg.data[pIdx + 3] = Math.round(tarnishAlphaBase * (alpha / 255));
 
-      // 2. Medium granular iron-oxide rust with crisp terracotta-orange flake islands & pits
+      // 2. Medium realistic granular rust — muted burnt-sienna, raw-ochre blisters, dusty pale-rust flake lips & dark umber pits
       const hMed =
-        fM * 0.38 +
-        rM * 0.28 +
-        flakesFine.cellVal * 0.20 +
+        fM * 0.32 +
+        rM * 0.22 +
+        flakesMed.cellVal * 0.18 +
+        flakesFine.cellVal * 0.14 +
         grit * 0.14;
       medHeight[idx] = hMed;
       const prevHMed =
-        x > 0 && y > 0 ? medHeight[(y - 1) * w + (x - 1)] || hMed : hMed;
-      const medRelief = (hMed - prevHMed) * 235;
-      const orangeFlakeIsland = flakesLarge.cellVal > 0.56 && flakesFine.edge > 0.08 ? 34 : 0;
-      const ochreGlint = flakesFine.edge < 0.15 && grit > 0.48 ? 30 : 0;
-      const darkPore = grit < 0.065 && fineNoise < 0.46 ? -48 : 0;
+        x > 1 && y > 1 ? medHeight[(y - 2) * w + (x - 2)] || hMed : hMed;
+      const medRelief = (hMed - prevHMed) * 280;
 
-      const mR = 148 + fM * 38 + medRelief * 0.9 + orangeFlakeIsland + ochreGlint + darkPore + (grit - 0.5) * 24 + rimShade;
-      const mG = 56 + fM * 26 + medRelief * 0.56 + orangeFlakeIsland * 0.52 + ochreGlint * 0.72 + darkPore * 0.55 + (grit - 0.5) * 14 + rimShade * 0.5;
-      const mB = 18 + fM * 12 + medRelief * 0.26 + orangeFlakeIsland * 0.18 + ochreGlint * 0.35 + darkPore * 0.3 + (grit - 0.5) * 8 + rimShade * 0.25;
+      const isOchreBloom = fOchre > 0.56 && flakesMed.cellVal > 0.40;
+      const isPaleFlakeLip = flakesMed.edge < 0.11 && grit > 0.46;
+      const isDeepUmberPit = (fM < 0.36 + rustDensityBoost * 0.18 && fineNoise < 0.50) || (grit < 0.095 && microGrit < 0.55);
 
-      medImg.data[pIdx] = Math.max(22, Math.min(228, Math.round(mR)));
-      medImg.data[pIdx + 1] = Math.max(12, Math.min(132, Math.round(mG)));
-      medImg.data[pIdx + 2] = Math.max(6, Math.min(60, Math.round(mB)));
-      const edgeWearRust = isBorder ? -28 : 0;
+      let mR = 144 + (fM - 0.5) * 44 + medRelief * 0.85 + (grit - 0.5) * 30 + (grainNoise - 0.5) * 22 + rimShade * 0.6;
+      let mG = 72 + (fM - 0.5) * 28 + medRelief * 0.52 + (grit - 0.5) * 18 + (grainNoise - 0.5) * 14 + rimShade * 0.4;
+      let mB = 38 + (fM - 0.5) * 18 + medRelief * 0.32 + (grit - 0.5) * 12 + (grainNoise - 0.5) * 10 + rimShade * 0.25;
+
+      if (isOchreBloom) {
+        // Golden-ochre / raw-sienna corrosion blisters seen across real weathered steel
+        const ochreMix = Math.min(1, (fOchre - 0.54) * 3.5);
+        mR = mR * (1 - ochreMix * 0.5) + (188 + (grit - 0.5) * 24) * (ochreMix * 0.5);
+        mG = mG * (1 - ochreMix * 0.6) + (116 + (grit - 0.5) * 18) * (ochreMix * 0.6);
+        mB = mB * (1 - ochreMix * 0.5) + (32 + (grit - 0.5) * 12) * (ochreMix * 0.5);
+      }
+      if (isPaleFlakeLip) {
+        // Dusty chalky terracotta-peach edge where rust scale splits away
+        mR += 34;
+        mG += 32;
+        mB += 28;
+      }
+      if (isDeepUmberPit) {
+        // Dark espresso-umber corrosion hollows
+        mR = mR * 0.44;
+        mG = mG * 0.40;
+        mB = mB * 0.42;
+      }
+
+      medImg.data[pIdx] = Math.max(36, Math.min(220, Math.round(mR)));
+      medImg.data[pIdx + 1] = Math.max(17, Math.min(154, Math.round(mG)));
+      medImg.data[pIdx + 2] = Math.max(11, Math.min(108, Math.round(mB)));
+      const edgeWearRust = isBorder ? -16 : 0;
       const medAlphaBase = Math.max(
-        110,
-        (isHeavySurface ? 236 + rM * 19 : 162 + rM * 32) + edgeWearRust,
+        175,
+        (isHeavySurface ? 244 + rM * 11 : 230 + rM * 24) + edgeWearRust + rustDensityBoost * 36,
       );
       medImg.data[pIdx + 3] = Math.round(
         Math.min(255, medAlphaBase * (alpha / 255)),
       );
 
-      // 3. Heavy flaky dark crust — fractured dark patches with orange under-rust peeking along seams
+      medBumpData[idx] = Math.max(
+        20,
+        Math.min(
+          224,
+          Math.round(
+            114 +
+              (hMed - 0.48) * 155 +
+              (isPaleFlakeLip ? 26 : 0) +
+              (isDeepUmberPit ? -44 : 0) +
+              (grit - 0.5) * 48,
+          ),
+        ),
+      );
+
+      // 3. Heavy flaky dark rust crust — weathered purplish-brown & espresso-maroon scale plates with sharp peeling bevels & ochre blooms
       if (!isHeavySurface) {
         crustHeight[idx] = 0;
+        crustBumpData[idx] = 0;
         crustImg.data[pIdx + 3] = 0;
         softImg.data[pIdx + 3] = 0;
         continue;
       }
 
+      const fCMacro = fbm(nCrust, wx * 0.028 + 5.2, wy * 0.028 + 2.8, 4);
+      const fCMed = fbm(nCrust, wx * 0.088 + 13.7, wy * 0.088 + 9.4, 4);
       const scaleFactor =
-        fC * 0.46 +
-        rC * 0.24 +
-        flakesLarge.cellVal * 0.18 +
-        (1 - flakesFine.f1) * 0.12;
-      // Leave crisp seams so vibrant orange oxide flakes peek naturally between dark crust patches
-      const seamCrack = flakesLarge.edge < 0.085 && grit > 0.35;
-      const fractureThreshold = 0.445 + (grit - 0.5) * 0.055;
-      const inCrust = scaleFactor > fractureThreshold && !seamCrack;
+        fCMacro * 0.42 +
+        fCMed * 0.28 +
+        flakesLarge.cellVal * 0.16 +
+        rC * 0.14;
+      // Irregular delaminated cracks & pitted windows exposing burnt-sienna/ochre rust underneath
+      const crackRelax = Math.max(0, -crustThresholdOffset * 1.4);
+      const crackCut =
+        (flakesLarge.edge < Math.max(0.025, 0.055 - crackRelax * 0.25) &&
+          fCMed < 0.56 - crackRelax * 0.5) ||
+        (flakesMed.edge < Math.max(0.018, 0.036 - crackRelax * 0.16) && grit > 0.48) ||
+        (fOchre > 0.65 + crackRelax * 0.4 && fCMed < 0.52);
+      const fractureThreshold = 0.436 + crustThresholdOffset + (grit - 0.5) * 0.048;
+      const inCrust = scaleFactor > fractureThreshold && !crackCut;
 
       const hCrust = inCrust
-        ? scaleFactor * 0.65 + flakesFine.edge * 0.22 + grit * 0.13
+        ? scaleFactor * 0.44 +
+          flakesMed.cellVal * 0.22 +
+          flakesFine.cellVal * 0.16 +
+          rC * 0.08 +
+          grit * 0.10
         : 0;
       crustHeight[idx] = hCrust;
 
       if (inCrust) {
         const prevHCrust =
-          x > 0 && y > 0 ? crustHeight[(y - 1) * w + (x - 1)] : 0;
-        const crustRelief = (hCrust - prevHCrust) * 230;
-        const coreDepth = Math.max(0, Math.min(1, (scaleFactor - 0.44) * 3.9));
-        const rimWarmth = flakesLarge.edge < 0.16 || scaleFactor < 0.50 ? 28 : 0;
-        const microPit = grit < 0.085 ? -22 : 0;
+          x > 1 && y > 1 ? crustHeight[(y - 2) * w + (x - 2)] : hCrust;
+        const crustRelief = (hCrust - prevHCrust) * 290;
+        const edgeDist = scaleFactor - fractureThreshold;
+        const coreDepth = Math.max(0, Math.min(1, edgeDist * 4.2));
 
-        const baseCR = 46 - coreDepth * 26 + rimWarmth + crustRelief * 0.85 + microPit + (grit - 0.5) * 18;
-        const baseCG = 22 - coreDepth * 14 + rimWarmth * 0.52 + crustRelief * 0.48 + microPit * 0.55 + (grit - 0.5) * 10;
-        const baseCB = 11 - coreDepth * 7 + rimWarmth * 0.26 + crustRelief * 0.24 + microPit * 0.3 + (grit - 0.5) * 6;
+        // Weathering signatures matching the real-rust macro photo:
+        // - dusty purple-taupe oxidized scale surfaces
+        // - dark espresso-brown recessed pits
+        // - occasional ochre-amber rust blisters erupting through crust
+        // - crisp light terracotta peeling edge bevels
+        const isPeelLip = edgeDist < 0.032 || flakesLarge.edge < 0.075;
+        const isCrustOchreSpot = fOchre > 0.62 && flakesFine.cellVal > 0.56 && !isPeelLip;
+        const isDeepHollow = (coreDepth > 0.62 && fCMed < 0.44) || grit < 0.075;
+        const chalkDust = fChalk > 0.56 ? (fChalk - 0.56) * 62 : 0;
 
-        const cR = Math.max(10, Math.min(132, baseCR));
-        const cG = Math.max(6, Math.min(72, baseCG));
-        const cB = Math.max(4, Math.min(38, baseCB));
+        // Muted weathered purplish-brown / maroon-slate iron-oxide base (desaturated, realistic, NOT red lava)
+        let cR =
+          92 -
+          coreDepth * 22 +
+          chalkDust * 0.95 +
+          crustRelief * 0.92 +
+          (flakesMed.cellVal - 0.5) * 20 +
+          (grit - 0.5) * 24 +
+          (grainNoise - 0.5) * 16;
+        let cG =
+          56 -
+          coreDepth * 16 +
+          chalkDust * 0.72 +
+          crustRelief * 0.62 +
+          (flakesMed.cellVal - 0.5) * 14 +
+          (grit - 0.5) * 16 +
+          (grainNoise - 0.5) * 11;
+        let cB =
+          50 -
+          coreDepth * 14 +
+          chalkDust * 0.74 +
+          crustRelief * 0.54 +
+          (flakesMed.cellVal - 0.5) * 12 +
+          (grit - 0.5) * 14 +
+          (grainNoise - 0.5) * 10;
 
-        crustImg.data[pIdx] = Math.round(cR);
-        crustImg.data[pIdx + 1] = Math.round(cG);
-        crustImg.data[pIdx + 2] = Math.round(cB);
+        if (isDeepHollow) {
+          // Rich dark ferric-umber pits without pitch-black flatness
+          cR = cR * 0.52 + (grit - 0.5) * 10;
+          cG = cG * 0.42 + (grit - 0.5) * 6;
+          cB = cB * 0.38 + (grit - 0.5) * 5;
+        }
+        if (isCrustOchreSpot) {
+          // Small warm amber-ochre rust speckles sitting on the dark crust
+          cR = 166 + (grit - 0.5) * 24 + crustRelief * 0.45;
+          cG = 94 + (grit - 0.5) * 16 + crustRelief * 0.30;
+          cB = 28 + (grit - 0.5) * 10 + crustRelief * 0.15;
+        }
+        if (isPeelLip) {
+          // Crisp flaking terracotta-peach edge where scale delaminates
+          cR += 36;
+          cG += 22;
+          cB += 10;
+        }
+
+        const fR = Math.max(32, Math.min(206, cR));
+        const fG = Math.max(15, Math.min(138, cG));
+        const fB = Math.max(11, Math.min(106, cB));
+
+        crustImg.data[pIdx] = Math.round(fR);
+        crustImg.data[pIdx + 1] = Math.round(fG);
+        crustImg.data[pIdx + 2] = Math.round(fB);
         crustImg.data[pIdx + 3] = Math.round(
-          Math.min(255, (234 + coreDepth * 21) * (alpha / 255)),
+          Math.min(255, (238 + coreDepth * 17) * (alpha / 255)),
         );
 
-        softImg.data[pIdx] = Math.round(Math.min(192, cR + 58));
-        softImg.data[pIdx + 1] = Math.round(Math.min(130, cG + 44));
-        softImg.data[pIdx + 2] = Math.round(Math.min(70, cB + 24));
+        crustBumpData[idx] = Math.max(
+          18,
+          Math.min(
+            255,
+            Math.round(
+              148 +
+                (hCrust - 0.5) * 165 +
+                (isPeelLip ? 38 : 0) +
+                (isDeepHollow ? -52 : 0) +
+                (flakesFine.edge < 0.11 ? -32 : 12) +
+                (grit - 0.5) * 44,
+            ),
+          ),
+        );
+
+        softImg.data[pIdx] = Math.round(Math.min(222, fR + 78));
+        softImg.data[pIdx + 1] = Math.round(Math.min(168, fG + 72));
+        softImg.data[pIdx + 2] = Math.round(Math.min(104, fB + 38));
         softImg.data[pIdx + 3] = crustImg.data[pIdx + 3];
       } else {
+        crustBumpData[idx] = 0;
         crustImg.data[pIdx + 3] = 0;
         softImg.data[pIdx + 3] = 0;
       }
@@ -1519,9 +1728,15 @@ export function generateCorrosionLayersForSilhouette(
     attempts++;
     const dx = Math.floor(dotRand() * w);
     const dy = Math.floor(dotRand() * h);
-    const pOff = (dy * w + dx) * 4 + 3;
-    const sAlpha = silData[pOff];
-    const hAlpha = heavyData ? heavyData[pOff] : sAlpha;
+    const off = dy * w + dx;
+    const sAlpha = silAlpha[off];
+    const hAlpha = precomputedHeavyMask
+      ? precomputedHeavyMask[off] === 1
+        ? 255
+        : 0
+      : heavyData
+        ? heavyData[off * 4 + 3]
+        : sAlpha;
     if (sAlpha < 210 || hAlpha < 200) continue;
 
     const r = 1.3 + dotRand() * 1.9;
@@ -1540,8 +1755,15 @@ export function generateCorrosionLayersForSilhouette(
       const sx = Math.round(dx + Math.cos(ang) * dist);
       const sy = Math.round(dy + Math.sin(ang) * dist);
       if (sx >= 0 && sx < w && sy >= 0 && sy < h) {
-        const sOff = (sy * w + sx) * 4 + 3;
-        if (silData[sOff] >= 180 && (!heavyData || heavyData[sOff] >= 180)) {
+        const sOff = sy * w + sx;
+        const shAlpha = precomputedHeavyMask
+          ? precomputedHeavyMask[sOff] === 1
+            ? 255
+            : 0
+          : heavyData
+            ? heavyData[sOff * 4 + 3]
+            : 255;
+        if (silAlpha[sOff] >= 180 && shAlpha >= 180) {
           dotsCtx.fillStyle = '#140F0C';
           dotsCtx.beginPath();
           dotsCtx.arc(sx, sy, 1.0 + dotRand() * 1.1, 0, Math.PI * 2);
@@ -1555,6 +1777,7 @@ export function generateCorrosionLayersForSilhouette(
   dotsCtx.globalCompositeOperation = 'destination-in';
   dotsCtx.drawImage(heavySurfaceCanvas ?? silhouetteCanvas, 0, 0);
   dotsCtx.globalCompositeOperation = 'source-over';
+  const dotsData = dotsCtx.getImageData(0, 0, w, h).data;
 
   return {
     blackDotsCanvas,
@@ -1562,6 +1785,13 @@ export function generateCorrosionLayersForSilhouette(
     mediumRustCanvas,
     heavyCrustCanvas,
     softenedCrustCanvas,
+    medBumpData,
+    crustBumpData,
+    silAlpha,
+    tarnishData: tarnishImg.data,
+    medData: medImg.data,
+    crustData: crustImg.data,
+    dotsData,
   };
 }
 

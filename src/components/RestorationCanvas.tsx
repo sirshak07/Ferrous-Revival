@@ -5,25 +5,50 @@ import { AsmrAudioEngine } from '../game/audioEngine';
 import { ParticleSystem } from '../game/particles';
 import {
   applyOutsideDragDelta,
+  buildDottedCircleProbePoints,
+  canTriggerLevel1WrongToolRecommendation,
+  clampAtlasBoundsToHemisphere,
   COMPLETION_ANIM_DURATION_SEC,
+  computeMinDistSqToPolyline,
   computeOutwardSafeAxis,
   computeRestorationProgress,
   computeScrapColorFromTotals,
+  computeTurnPitchLift,
   consumeScrapMass,
+  createLevel1TeachState,
   createRestorationGrid,
   createTableRestingToolState,
   createToolDropPhysics,
   createTurnControlState,
+  downsampleStrokeSamples,
   evaluateWrongToolFeedback,
   finalizeGridToComplete,
-  interpolateStrokePoints,
+  getRelicDifficultyConfig,
+  getResponsiveHeroLayout,
+  getToolHaloRadiusPx,
+  getToolVisualScale,
+  mergeAtlasDirtyRects,
+  onLevel1ToolSelected,
+  recordLevel1RecommendedTool,
+  recordWetDirtyBounds,
+  resolveHeroTableCollision,
+  resolveStrokePartGroupId,
+  shouldContinueAtlasStrokeSegment,
   shouldDropToolOnRelease,
+  stepLevel1ToolCleaning,
   stepToolDropPhysics,
   stepTurnControl,
   syncGridCellFromAlphas,
   uvToCanvasPixel,
+  WET_FADE_INTERVAL_SEC,
+  WET_FADE_MAX_STEPS,
+  WET_HOLD_SEC,
+  type AtlasRect,
+  type Level1TeachState,
+  type Point2D,
   type RestorationGrid,
   type SurfaceLayerSample,
+  type TableColliderBounds,
   type ToolDropPhysicsState,
   type TurnControlState,
 } from '../game/restorationLogic';
@@ -45,13 +70,6 @@ import {
   type ToolId,
 } from '../game/types';
 
-interface WrongToolEvent {
-  message: string;
-  recommendedTool: ToolId;
-  x: number;
-  y: number;
-}
-
 interface RestorationCanvasProps {
   phase: GamePhase;
   objectId: ObjectId;
@@ -62,7 +80,7 @@ interface RestorationCanvasProps {
   onProgressChange: (progress: RestorationProgress) => void;
   onActiveSideChange: (side: 1 | 2) => void;
   onToolSuccess: (tool: ToolId) => void;
-  onWrongToolFeedback: (event: WrongToolEvent) => void;
+  onRecommendedTool?: (tool: ToolId, completedTool?: ToolId) => void;
   onStrokeIncrement: () => void;
   onCelebrationComplete: () => void;
 }
@@ -77,7 +95,7 @@ export function RestorationCanvas({
   onProgressChange,
   onActiveSideChange,
   onToolSuccess,
-  onWrongToolFeedback,
+  onRecommendedTool,
   onStrokeIncrement,
   onCelebrationComplete,
 }: RestorationCanvasProps) {
@@ -92,7 +110,7 @@ export function RestorationCanvas({
     onProgressChange,
     onActiveSideChange,
     onToolSuccess,
-    onWrongToolFeedback,
+    onRecommendedTool,
     onStrokeIncrement,
     onCelebrationComplete,
   });
@@ -104,7 +122,7 @@ export function RestorationCanvas({
     onProgressChange,
     onActiveSideChange,
     onToolSuccess,
-    onWrongToolFeedback,
+    onRecommendedTool,
     onStrokeIncrement,
     onCelebrationComplete,
   };
@@ -133,10 +151,15 @@ export function RestorationCanvas({
     lastReportedRawPercent: number;
     lastReportedSide: 1 | 2;
     lastWrongToastAt: number;
+    lastCleanStrokeAt: number;
+    lastCleanTickAt: number;
+    level1Teach: Level1TeachState;
+    latestProgress: RestorationProgress | null;
     completed: boolean;
     gleamTimer: number;
     gleamDone: boolean;
     hasWetGlow: boolean;
+    wetHoldRemaining: number;
     wetFadeAccum: number;
     wetFadeSteps: number;
     curlWasteAccum: number;
@@ -146,7 +169,13 @@ export function RestorationCanvas({
     dropFromRelease: boolean;
     dropMoveDist: number;
     dropAge: number;
+    heroScale: number;
+    heroCenterYOffset: number;
+    heroRollZ: number;
+    heroBaseTiltX: number;
     needsGlRender: boolean;
+    overlayPausedDrawn: boolean;
+    wetBounds: { frontRect: AtlasRect | null; backRect: AtlasRect | null };
   } | null>(null);
 
   const getBoardBounds = (stage: WorkbenchStage) => ({
@@ -154,6 +183,21 @@ export function RestorationCanvas({
     maxX: stage.boardMaxX,
     minZ: stage.boardMinZ,
     maxZ: stage.boardMaxZ,
+  });
+
+  const getTableColliderBounds = (stage: WorkbenchStage): TableColliderBounds => ({
+    boardTopY: stage.boardTopY,
+    boardMinX: stage.physicalBoardMinX,
+    boardMaxX: stage.physicalBoardMaxX,
+    boardMinZ: stage.physicalBoardMinZ,
+    boardMaxZ: stage.physicalBoardMaxZ,
+    platterTopY: stage.platterTopY,
+    platterRadius: stage.platterRadius,
+    platterCenterZ: 0.16,
+    counterTopY: -0.5,
+    curbTopY: -0.04,
+    curbMaxZ: -1.61,
+    clearance: 0.015,
   });
 
   // Sync mute state
@@ -178,6 +222,12 @@ export function RestorationCanvas({
     }
     const sim = simRef.current;
     if (sim) {
+      if (objectIdRef.current === 'wrench') {
+        sim.level1Teach = onLevel1ToolSelected(sim.level1Teach, activeTool);
+        sim.lastWrongToastAt = 0;
+        sim.lastCleanStrokeAt = 0;
+        sim.lastCleanTickAt = 0;
+      }
       if (phase === 'playing' && !sim.completed) {
         if (sim.dropPhysics && sim.dropPhysics.active) {
           sim.dropPhysics = createTableRestingToolState(
@@ -229,15 +279,38 @@ export function RestorationCanvas({
       nextHero.initialBlackDots,
     );
 
-    nextHero.group.position.set(0, nextHero.baseCenterY, 0.16);
-    nextHero.group.rotation.set(nextHero.baseTiltX, 0.18, 0);
+    const layout = getResponsiveHeroLayout(
+      objectId,
+      nextHero.baseCenterY,
+      sim.cssW,
+      nextHero.baseTiltX,
+    );
+    nextHero.group.scale.setScalar(layout.scale);
+    nextHero.group.position.set(
+      0,
+      nextHero.baseCenterY + layout.centerYOffset,
+      0.16,
+    );
+    nextHero.group.rotation.set(layout.baseTiltX, layout.initialYaw, layout.rollZ);
     sim.scene.add(nextHero.group);
     sim.stage.setStandForObject(objectId);
-    sim.stage.setStandYaw(0.18);
+    sim.stage.setStandYaw(layout.initialYaw);
+    sim.stage.setFulcrumPose(
+      objectId,
+      nextHero.group.position,
+      layout.scale,
+      layout.baseTiltX,
+      layout.initialYaw,
+      layout.rollZ,
+    );
 
     sim.hero = nextHero;
+    sim.heroScale = layout.scale;
+    sim.heroCenterYOffset = layout.centerYOffset;
+    sim.heroRollZ = layout.rollZ;
+    sim.heroBaseTiltX = layout.baseTiltX;
     sim.grid = nextGrid;
-    sim.turn = createTurnControlState(0.18, 0);
+    sim.turn = createTurnControlState(layout.initialYaw, 0);
     sim.particles.clearWorkbench();
     sim.waste3d.clear();
     sim.stage.contactShadowMat.opacity = 0.86;
@@ -245,12 +318,21 @@ export function RestorationCanvas({
     sim.lastReportedRawPercent = 0;
     sim.lastReportedSide = 1;
     sim.lastWrongToastAt = 0;
+    sim.lastCleanStrokeAt = 0;
+    sim.lastCleanTickAt = 0;
+    sim.level1Teach = createLevel1TeachState(toolRef.current);
+    const diffCfg = getRelicDifficultyConfig(objectId);
+    const initialProgress = computeRestorationProgress(nextGrid, diffCfg);
+    sim.latestProgress = initialProgress;
     sim.completed = false;
     sim.gleamTimer = 0;
     sim.gleamDone = false;
     sim.hasWetGlow = false;
+    sim.wetHoldRemaining = 0;
     sim.wetFadeAccum = 0;
     sim.wetFadeSteps = 0;
+    sim.wetBounds.frontRect = null;
+    sim.wetBounds.backRect = null;
     sim.curlWasteAccum = 0;
     sim.flakeWasteAccum = 0;
     sim.brushWasteAccum = 0;
@@ -263,9 +345,10 @@ export function RestorationCanvas({
     sim.dropMoveDist = 0;
     sim.dropAge = 0;
     sim.needsGlRender = true;
+    sim.overlayPausedDrawn = false;
 
     callbacksRef.current.onActiveSideChange(1);
-    callbacksRef.current.onProgressChange(computeRestorationProgress(nextGrid));
+    callbacksRef.current.onProgressChange(initialProgress);
   }, [objectId, resetNonce]);
 
   // Main isolated WebGL & 2D Particle Overlay setup
@@ -305,7 +388,7 @@ export function RestorationCanvas({
 
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 0.98;
+    renderer.toneMappingExposure = 0.92;
     renderer.domElement.style.display = 'block';
     renderer.domElement.style.width = '100%';
     renderer.domElement.style.height = '100%';
@@ -319,19 +402,19 @@ export function RestorationCanvas({
     scene.background = new THREE.Color(0x1d2228);
     scene.fog = new THREE.Fog(0x1d2228, 13, 24);
 
-    // Studio IBL environment so polished steel/brass gleams realistically
+    // Soft studio IBL environment so metal reads cleanly without harsh sunlight glare
     const pmrem = new THREE.PMREMGenerator(renderer);
     const roomEnv = new RoomEnvironment();
-    const envTarget = pmrem.fromScene(roomEnv, 0.04);
+    const envTarget = pmrem.fromScene(roomEnv, 0.09);
     scene.environment = envTarget.texture;
     roomEnv.dispose();
     pmrem.dispose();
 
-    // Warm overhead workshop key + cool studio fill lighting calibrated for rich 3D rust contrast
-    const hemiLight = new THREE.HemisphereLight(0xfff4e2, 0x3b2a1c, 0.68);
+    // Diffused overhead workshop key + balanced ambient fill (prevents blinding specular flashes)
+    const hemiLight = new THREE.HemisphereLight(0xfff4e2, 0x3b2a1c, 0.84);
     scene.add(hemiLight);
 
-    const keyLight = new THREE.DirectionalLight(0xfff0da, 1.75);
+    const keyLight = new THREE.DirectionalLight(0xfff0da, 1.15);
     keyLight.position.set(3.2, 6.8, 3.8);
     if (!isSoftwareGl) {
       keyLight.castShadow = true;
@@ -346,7 +429,7 @@ export function RestorationCanvas({
     }
     scene.add(keyLight);
 
-    const rimLight = new THREE.DirectionalLight(0xcbe2ff, 0.88);
+    const rimLight = new THREE.DirectionalLight(0xcbe2ff, 0.5);
     rimLight.position.set(-4.2, 4.2, -3.2);
     scene.add(rimLight);
 
@@ -409,6 +492,10 @@ export function RestorationCanvas({
       maxAnisotropy,
       cssW: 1280,
       cssH: 720,
+      rectLeft: 0,
+      rectTop: 0,
+      rectW: 1280,
+      rectH: 720,
       boardScreenBottomY: 620,
       boardCenterScreenX: 640,
       boardCenterScreenY: 420,
@@ -416,10 +503,15 @@ export function RestorationCanvas({
       lastReportedRawPercent: 0,
       lastReportedSide: 1 as 1 | 2,
       lastWrongToastAt: 0,
+      lastCleanStrokeAt: 0,
+      lastCleanTickAt: 0,
+      level1Teach: createLevel1TeachState(toolRef.current),
+      latestProgress: null as RestorationProgress | null,
       completed: false,
       gleamTimer: 0,
       gleamDone: false,
       hasWetGlow: false,
+      wetHoldRemaining: 0,
       wetFadeAccum: 0,
       wetFadeSteps: 0,
       curlWasteAccum: 0,
@@ -433,42 +525,60 @@ export function RestorationCanvas({
       dropFromRelease: false,
       dropMoveDist: 0,
       dropAge: 0,
+      heroScale: 1,
+      heroCenterYOffset: 0,
+      heroRollZ: 0,
+      heroBaseTiltX: hero.baseTiltX,
       needsGlRender: true,
+      overlayPausedDrawn: false,
+      wetBounds: { frontRect: null as AtlasRect | null, backRect: null as AtlasRect | null },
     };
+    const initialProgress = computeRestorationProgress(
+      grid,
+      getRelicDifficultyConfig(objectIdRef.current),
+    );
+    simState.latestProgress = initialProgress;
     simRef.current = simState;
     callbacksRef.current.onActiveSideChange(1);
-    callbacksRef.current.onProgressChange(computeRestorationProgress(grid));
+    callbacksRef.current.onProgressChange(initialProgress);
 
+    const _projTmpVec = new THREE.Vector3();
     const projectWorldToScreen = (
       worldPos: THREE.Vector3,
       out: { x: number; y: number },
     ) => {
-      const p = worldPos.clone().project(camera);
-      out.x = ((p.x + 1) * 0.5) * simState.cssW;
-      out.y = ((-p.y + 1) * 0.5) * simState.cssH;
+      _projTmpVec.copy(worldPos).project(camera);
+      out.x = ((_projTmpVec.x + 1) * 0.5) * simState.cssW;
+      out.y = ((-_projTmpVec.y + 1) * 0.5) * simState.cssH;
     };
 
-    const syncBoardScreenMetrics = () => {
-      const tmp = { x: 0, y: 0 };
-      const pMinX = new THREE.Vector3(-2.55, stage.boardTopY, 0.25);
-      const pMaxX = new THREE.Vector3(2.55, stage.boardTopY, 0.25);
-      const pMinZ = new THREE.Vector3(0, stage.boardTopY, -1.15);
-      const pMaxZ = new THREE.Vector3(0, stage.boardTopY, 1.65);
-      const pCenter = new THREE.Vector3(0, stage.boardTopY, 0.25);
+    const _syncPMinX = new THREE.Vector3();
+    const _syncPMaxX = new THREE.Vector3();
+    const _syncPMinZ = new THREE.Vector3();
+    const _syncPMaxZ = new THREE.Vector3();
+    const _syncPCenter = new THREE.Vector3();
+    const _syncTmp = { x: 0, y: 0 };
 
-      projectWorldToScreen(pMinX, tmp);
-      const leftX = tmp.x;
-      projectWorldToScreen(pMaxX, tmp);
-      const rightX = tmp.x;
-      projectWorldToScreen(pMinZ, tmp);
-      const topY = tmp.y;
-      projectWorldToScreen(pMaxZ, tmp);
-      const bottomY = tmp.y;
-      projectWorldToScreen(pCenter, tmp);
+    const syncBoardScreenMetrics = () => {
+      _syncPMinX.set(stage.boardMinX, stage.boardTopY, 0.25);
+      _syncPMaxX.set(stage.boardMaxX, stage.boardTopY, 0.25);
+      _syncPMinZ.set(0, stage.boardTopY, stage.boardMinZ);
+      _syncPMaxZ.set(0, stage.boardTopY, stage.boardMaxZ);
+      _syncPCenter.set(0, stage.boardTopY, 0.25);
+
+      projectWorldToScreen(_syncPMinX, _syncTmp);
+      const leftX = _syncTmp.x;
+      projectWorldToScreen(_syncPMaxX, _syncTmp);
+      const rightX = _syncTmp.x;
+      projectWorldToScreen(_syncPMinZ, _syncTmp);
+      const topY = _syncTmp.y;
+      projectWorldToScreen(_syncPMaxZ, _syncTmp);
+      const bottomY = _syncTmp.y;
+      projectWorldToScreen(_syncPCenter, _syncTmp);
 
       simState.boardScreenBottomY = bottomY;
-      simState.boardCenterScreenX = tmp.x;
-      simState.boardCenterScreenY = tmp.y;
+      simState.boardCenterScreenX = _syncTmp.x;
+      simState.boardCenterScreenY = _syncTmp.y;
       simState.particles.setBoardBounds(
         Math.min(leftX, rightX),
         Math.max(leftX, rightX),
@@ -477,8 +587,19 @@ export function RestorationCanvas({
       );
     };
 
-    const handleResize = () => {
+    const syncCachedRect = () => {
       const rect = container.getBoundingClientRect();
+      simState.rectLeft = rect.left;
+      simState.rectTop = rect.top;
+      simState.rectW = Math.max(1, rect.width);
+      simState.rectH = Math.max(1, rect.height);
+      return rect;
+    };
+
+    let hasSizedOnce = false;
+    const handleResize = () => {
+      simState.overlayPausedDrawn = false;
+      const rect = syncCachedRect();
       const w = Math.max(320, Math.floor(rect.width));
       const h = Math.max(320, Math.floor(rect.height));
       simState.cssW = w;
@@ -491,22 +612,75 @@ export function RestorationCanvas({
       renderer.setSize(w, h, false);
       camera.aspect = w / h;
 
-      // Adapt camera slightly back on narrow mobile portrait viewports so full relic + board + top bin frame cleanly
-      if (w < 720) {
-        camera.fov = 46;
-        camera.position.set(0, 4.95, 7.25);
-        camera.lookAt(0, 0.14, -0.45);
+      const isMobile = w < 720;
+      stage.setCompactMobile(isMobile);
+      waste3d.setBoardBounds(
+        stage.boardMinX,
+        stage.boardMaxX,
+        stage.boardMinZ,
+        stage.boardMaxZ,
+      );
+
+      const layout = getResponsiveHeroLayout(
+        objectIdRef.current,
+        simState.hero.baseCenterY,
+        w,
+        simState.hero.baseTiltX,
+      );
+      simState.heroScale = layout.scale;
+      simState.heroCenterYOffset = layout.centerYOffset;
+      simState.heroRollZ = layout.rollZ;
+      simState.heroBaseTiltX = layout.baseTiltX;
+      if (!simState.completed) {
+        simState.hero.group.scale.setScalar(layout.scale);
+        simState.hero.group.position.set(
+          0,
+          simState.hero.baseCenterY + layout.centerYOffset,
+          0.16,
+        );
+        simState.hero.group.rotation.z = layout.rollZ;
+        if (!hasSizedOnce) {
+          simState.turn = createTurnControlState(layout.initialYaw, 0);
+          simState.hero.group.rotation.x = layout.baseTiltX;
+          simState.hero.group.rotation.y = layout.initialYaw;
+          stage.setStandYaw(layout.initialYaw);
+        }
+        simState.stage.setFulcrumPose(
+          objectIdRef.current,
+          simState.hero.group.position,
+          layout.scale,
+          simState.hero.group.rotation.x,
+          simState.hero.group.rotation.y,
+          layout.rollZ,
+        );
+      }
+      hasSizedOnce = true;
+
+      if (isMobile) {
+        camera.fov = 47;
+        camera.position.set(0, 3.36, 5.04);
+        camera.lookAt(0, 0.44, 0.12);
       } else {
-        camera.fov = 38;
-        camera.position.set(0, 4.15, 5.75);
-        camera.lookAt(0, 0.20, -0.45);
+        camera.fov = 40;
+        camera.position.set(0, 3.85, 5.35);
+        camera.lookAt(0, 0.20, -0.38);
       }
       camera.updateProjectionMatrix();
       syncBoardScreenMetrics();
+      if (simState.dropPhysics && simState.dropPhysics.active) {
+        simState.dropPhysics = createTableRestingToolState(
+          stage.boardTopY,
+          getBoardBounds(stage),
+          toolRef.current,
+        );
+      }
       renderer.render(scene, camera);
       simState.needsGlRender = false;
     };
 
+    if (!isSoftwareGl) {
+      renderer.compile(scene, camera);
+    }
     handleResize();
     const resizeObserver = new ResizeObserver(handleResize);
     resizeObserver.observe(container);
@@ -525,12 +699,14 @@ export function RestorationCanvas({
       screenY: 0,
       inside: false,
       hoveringHero: false,
+      directHoveringHero: false,
       hadCleanContact: false,
       strokeRemovedProgress: false,
       stuckOnHero: false,
       hasLastAtlas: false,
       lastAtlasX: 0,
       lastAtlasY: 0,
+      lastAtlasGroupId: 0,
       hitWorldPos: new THREE.Vector3(0, hero.baseCenterY, 0.24),
       hitWorldNormal: new THREE.Vector3(0, 0, 1),
       surfaceClearance: 0,
@@ -545,6 +721,7 @@ export function RestorationCanvas({
       activeRemoval: 0,
       resistanceRatio: 0,
       countedStroke: false,
+      hoverDirty: false,
     };
 
     const _probeOrigin = new THREE.Vector3();
@@ -559,6 +736,7 @@ export function RestorationCanvas({
       hitPos: THREE.Vector3,
       hitNorm: THREE.Vector3,
     ): number => {
+      if (toolRef.current === 'laser') return 0;
       _probeToCam.subVectors(camera.position, hitPos);
       const safe = computeOutwardSafeAxis(hitNorm, _probeToCam);
       _probeDir.set(-safe.x, -safe.y, -safe.z);
@@ -571,11 +749,12 @@ export function RestorationCanvas({
       }
       _probeFwd.crossVectors(_probeDir, _probeRight).normalize();
 
+      const toolScale = getToolVisualScale(toolRef.current);
       const offsets: [number, number][] = [
-        [0.18, 0.0],
-        [0.36, 0.06],
-        [-0.14, 0.0],
-        [0.0, 0.14],
+        [0.18 * toolScale, 0.0],
+        [0.36 * toolScale, 0.06 * toolScale],
+        [-0.14 * toolScale, 0.0],
+        [0.0, 0.14 * toolScale],
       ];
       const probeDist = 0.85;
       let maxProtrusion = 0;
@@ -603,81 +782,74 @@ export function RestorationCanvas({
       return Math.min(0.42, maxProtrusion);
     };
 
-    const stampScratch = document.createElement('canvas');
-    stampScratch.width = 140;
-    stampScratch.height = 140;
-    const stampScratchCtx = stampScratch.getContext('2d', {
-      willReadFrequently: true,
-    })!;
-
     const tmpScreen = { x: 0, y: 0 };
     const boardFloorRef = new THREE.Vector3();
 
-    const stampToolAtAtlas = (
-      ax: number,
-      ay: number,
+    const stampStrokeCapsule = (
+      pts: readonly Point2D[],
       dx: number,
       dy: number,
       spawnScreenX: number,
       spawnScreenY: number,
-      boardDropY: number,
-      dirty: { x0: number; y0: number; x1: number; y1: number },
-    ) => {
+      dirtyState: { rects: AtlasRect[]; pbr: boolean; bump: boolean },
+    ): boolean => {
+      if (pts.length === 0) return false;
       const hModel = simState.hero;
+      const diffCfg = getRelicDifficultyConfig(objectIdRef.current);
+      const wearScale = diffCfg.wearScale;
+      const lemonScale = diffCfg.lemonScale;
+      const easyScale = diffCfg.easyScale;
       const tool = toolRef.current;
       const toolSpec = TOOLS.find((t) => t.id === tool) ?? TOOLS[0];
-      // Scale stroke radius onto 1024x1024 dual-sided atlas
-      const radiusPx = toolSpec.radiusPx * 1.15;
-      const easyRadiusPx = tool === 'laser' ? radiusPx : radiusPx * 1.32;
+      // Match stamp radius cleanly to visual dotted tool tip (~30-44 atlas px) so adjacent jaws/surfaces never cross-clean
+      const radiusPx = toolSpec.radiusPx * 0.56;
+      const easyRadiusPx = tool === 'laser' ? radiusPx : radiusPx * 1.08;
 
-      const pad = Math.ceil(easyRadiusPx + 2);
-      const x0 = Math.max(0, Math.floor(ax - pad));
-      const y0 = Math.max(0, Math.floor(ay - pad));
-      const x1 = Math.min(ATLAS_SIZE, Math.ceil(ax + pad));
-      const y1 = Math.min(ATLAS_SIZE, Math.ceil(ay + pad));
-      const bw = x1 - x0;
-      const bh = y1 - y0;
-      if (bw <= 0 || bh <= 0) return;
-
-      dirty.x0 = Math.min(dirty.x0, x0);
-      dirty.y0 = Math.min(dirty.y0, y0);
-      dirty.x1 = Math.max(dirty.x1, x1);
-      dirty.y1 = Math.max(dirty.y1, y1);
-
-      if (stampScratch.width < bw || stampScratch.height < bh) {
-        stampScratch.width = Math.max(stampScratch.width, bw);
-        stampScratch.height = Math.max(stampScratch.height, bh);
+      let minPxX = pts[0].x;
+      let maxPxX = pts[0].x;
+      let minPxY = pts[0].y;
+      let maxPxY = pts[0].y;
+      for (let i = 1; i < pts.length; i++) {
+        const p = pts[i];
+        if (p.x < minPxX) minPxX = p.x;
+        if (p.x > maxPxX) maxPxX = p.x;
+        if (p.y < minPxY) minPxY = p.y;
+        if (p.y > maxPxY) maxPxY = p.y;
       }
 
-      const lx = ax - x0;
-      const ly = ay - y0;
-      const dragDist = Math.hypot(dx, dy);
-      const dragAngle = dragDist > 0.5 ? Math.atan2(dy, dx) : 0;
+      const pad = Math.ceil(easyRadiusPx + 2);
+      const x0 = Math.max(0, Math.floor(minPxX - pad));
+      const x1 = Math.min(ATLAS_SIZE, Math.ceil(maxPxX + pad));
+      const clampedY = clampAtlasBoundsToHemisphere(
+        Math.floor(minPxY - pad),
+        Math.ceil(maxPxY + pad),
+        pts[0].y,
+        ATLAS_SIZE,
+      );
+      const y0 = clampedY.y0;
+      const y1 = clampedY.y1;
+      const bw = x1 - x0;
+      const bh = y1 - y0;
+      if (bw <= 0 || bh <= 0) return false;
 
-      const silCtx = hModel.silhouetteCanvas.getContext('2d', {
-        willReadFrequently: true,
-      })!;
-      const crustCtx = hModel.heavyCrustCanvas.getContext('2d', {
-        willReadFrequently: true,
-      })!;
-      const softLayerCtx = hModel.softenedCrustCanvas.getContext('2d', {
-        willReadFrequently: true,
-      })!;
-      const softenCtx = hModel.softenMaskCanvas.getContext('2d', {
-        willReadFrequently: true,
-      })!;
-      const medCtx = hModel.mediumRustCanvas.getContext('2d', {
-        willReadFrequently: true,
-      })!;
-      const dotsCtx = hModel.blackDotsCanvas.getContext('2d', {
-        willReadFrequently: true,
-      })!;
-      const tarnishCtx = hModel.tarnishCanvas.getContext('2d', {
-        willReadFrequently: true,
-      })!;
-      const polishCtx = hModel.polishMaskCanvas.getContext('2d', {
-        willReadFrequently: true,
-      })!;
+      const endPt = pts[pts.length - 1];
+      const endLx = endPt.x - x0;
+      const endLy = endPt.y - y0;
+      const dragDist = Math.hypot(dx, dy);
+      const normX = dragDist > 0.5 ? -dy / dragDist : 0;
+      const normY = dragDist > 0.5 ? dx / dragDist : 1;
+
+      const {
+        silAlpha,
+        crustCtx,
+        softLayerCtx,
+        softenCtx,
+        medCtx,
+        dotsCtx,
+        tarnishCtx,
+        polishCtx,
+        wetCtx,
+      } = hModel;
 
       let acidApplied = 0;
       let crustRemoved = 0;
@@ -688,195 +860,258 @@ export function RestorationCanvas({
       let dotsRemoved = 0;
       let polishAdded = 0;
       let activityPixels = 0;
+      let anyTextureModified = false;
+
+      let cachedCrustImg: ImageData | null = null;
+      let cachedSoftenImg: ImageData | null = null;
+      let cachedMedImg: ImageData | null = null;
+      let cachedTarnishImg: ImageData | null = null;
+      let cachedPolishImg: ImageData | null = null;
 
       const heavyMask = hModel.heavySurfaceMask;
+      const partOwnerMask = hModel.partOwnerMask;
+      const activeGroupId = resolveStrokePartGroupId(partOwnerMask, ATLAS_SIZE, pts);
+      const rSq = radiusPx * radiusPx;
+      const invR = 1 / Math.max(1, radiusPx);
 
       if (tool === 'lemon') {
+        // Lemon strictly penetrates & softens rust layers—it never directly strips crust, rust, or tarnish
         const crustImg = crustCtx.getImageData(x0, y0, bw, bh);
         const softenImg = softenCtx.getImageData(x0, y0, bw, bh);
         const medImg = medCtx.getImageData(x0, y0, bw, bh);
         const tarnishImg = tarnishCtx.getImageData(x0, y0, bw, bh);
+        const wetImg = wetCtx.getImageData(x0, y0, bw, bh);
+        cachedCrustImg = crustImg;
+        cachedSoftenImg = softenImg;
+        cachedMedImg = medImg;
+        cachedTarnishImg = tarnishImg;
 
-        const rSq = radiusPx * radiusPx;
+        let softenChanged = false;
+        let wetChanged = false;
+        let touchedWetZone = false;
+        const glowRSq = rSq * 0.78;
+        const invGlowR = 1 / Math.max(1, radiusPx * 0.88);
         for (let py = 0; py < bh; py++) {
-          const dyPx = py - ly;
-          const ayRow = (y0 + py) * ATLAS_SIZE + x0;
+          const ay = y0 + py;
+          const ayRow = ay * ATLAS_SIZE + x0;
           for (let px = 0; px < bw; px++) {
-            const dxPx = px - lx;
-            const dSq = dxPx * dxPx + dyPx * dyPx;
-            if (dSq > rSq) continue;
-            if (heavyMask[ayRow + px] === 0) continue;
+            const owner = partOwnerMask[ayRow + px];
+            if (owner === 0) continue;
+            if (activeGroupId !== 0 && owner !== activeGroupId) continue;
 
-            const w = Math.min(1, (1 - dSq / rSq) * 1.45);
+            const dSq = computeMinDistSqToPolyline(x0 + px, ay, pts);
+            if (dSq > rSq) continue;
+
             const pIdx = (py * bw + px) * 4;
+            if (dSq <= glowRSq) {
+              touchedWetZone = true;
+              const gt = Math.max(0, Math.min(1, 1 - Math.sqrt(dSq) * invGlowR));
+              const gs = gt * gt * (3 - 2 * gt);
+              const prevW = wetImg.data[pIdx + 3];
+              const nextW = Math.min(165, prevW + Math.round(38 * gs));
+              if (nextW > prevW) {
+                wetImg.data[pIdx] = 246;
+                wetImg.data[pIdx + 1] = 206;
+                wetImg.data[pIdx + 2] = 70;
+                wetImg.data[pIdx + 3] = nextW;
+                wetChanged = true;
+              }
+            }
+
             const cA = crustImg.data[pIdx + 3];
-            if (cA > 15) {
-              const prevS = softenImg.data[pIdx + 3];
-              const nextS = Math.min(255, prevS + Math.round(235 * w));
-              if (nextS > prevS) {
-                softenImg.data[pIdx] = 255;
-                softenImg.data[pIdx + 1] = 255;
-                softenImg.data[pIdx + 2] = 255;
-                softenImg.data[pIdx + 3] = nextS;
-                acidApplied += (nextS - prevS) / 255;
-                activityPixels++;
-              }
-              const dc = Math.round(26 * w);
-              if (dc > 0) {
-                const nextCA = Math.max(0, cA - dc);
-                crustImg.data[pIdx + 3] = nextCA;
-                crustRemoved += (cA - nextCA) / 255;
-              }
-            } else if (medImg.data[pIdx + 3] > 20) {
-              // Wrong-layer ~18% citric etch on exposed medium rust
-              const mA = medImg.data[pIdx + 3];
-              const dm = Math.max(2, Math.round(mA * 0.18 * w));
-              const nextMA = mA - dm <= 8 ? 0 : mA - dm;
-              medImg.data[pIdx + 3] = nextMA;
-              rustRemoved += (mA - nextMA) / 255;
+            const mA = medImg.data[pIdx + 3];
+            const tA = tarnishImg.data[pIdx + 3];
+            if (cA <= 15 && mA <= 15 && tA <= 15) continue;
+
+            const t = Math.max(0, Math.min(1, 1 - Math.sqrt(dSq) * invR));
+            const smooth = t * t * (3 - 2 * t);
+            const w = Math.min(1, smooth * 1.35);
+            const prevS = softenImg.data[pIdx + 3];
+            const nextS = Math.min(
+              255,
+              prevS + Math.max(w > 0.02 ? 4 : 0, Math.round(255 * w * lemonScale)),
+            );
+            if (nextS > prevS) {
+              softenImg.data[pIdx] = 255;
+              softenImg.data[pIdx + 1] = 255;
+              softenImg.data[pIdx + 2] = 255;
+              softenImg.data[pIdx + 3] = nextS;
+              acidApplied += (nextS - prevS) / 255;
               activityPixels++;
-            } else if (tarnishImg.data[pIdx + 3] > 20) {
-              const tA = tarnishImg.data[pIdx + 3];
-              const dt = Math.max(2, Math.round(tA * 0.16 * w));
-              const nextTA = tA - dt <= 8 ? 0 : tA - dt;
-              tarnishImg.data[pIdx + 3] = nextTA;
-              tarnishRemoved += (tA - nextTA) / 255;
-              activityPixels++;
+              softenChanged = true;
             }
           }
         }
-        crustCtx.putImageData(crustImg, x0, y0);
-        softenCtx.putImageData(softenImg, x0, y0);
-        medCtx.putImageData(medImg, x0, y0);
-        tarnishCtx.putImageData(tarnishImg, x0, y0);
+        if (softenChanged) {
+          softenCtx.putImageData(softenImg, x0, y0);
+          anyTextureModified = true;
+        }
+        if (wetChanged) {
+          wetCtx.putImageData(wetImg, x0, y0);
+          anyTextureModified = true;
+        }
+        if (wetChanged || touchedWetZone) {
+          recordWetDirtyBounds(simState.wetBounds, x0, y0, x1, y1, ATLAS_SIZE);
+          simState.hasWetGlow = true;
+          simState.wetHoldRemaining = WET_HOLD_SEC;
+          simState.wetFadeSteps = 0;
+          simState.wetFadeAccum = 0;
+        }
 
-        const wCtx = hModel.wetGlowCanvas.getContext('2d')!;
-        const wg = wCtx.createRadialGradient(ax, ay, 2, ax, ay, radiusPx * 0.85);
-        wg.addColorStop(0, 'rgba(246, 206, 70, 0.18)');
-        wg.addColorStop(0.7, 'rgba(246, 206, 70, 0.06)');
-        wg.addColorStop(1, 'rgba(246, 206, 70, 0)');
-        wCtx.fillStyle = wg;
-        wCtx.beginPath();
-        wCtx.arc(ax, ay, radiusPx * 0.85, 0, Math.PI * 2);
-        wCtx.fill();
-
-        simState.hasWetGlow = true;
-        simState.wetFadeSteps = 0;
-
-        if ((acidApplied > 2 || activityPixels > 8) && Math.random() < 0.72) {
+        if ((acidApplied > 1.5 || activityPixels > 8) && Math.random() < 0.78) {
+          boardFloorRef.set(
+            pointer.hitWorldPos.x,
+            simState.stage.boardTopY,
+            pointer.hitWorldPos.z + 0.15,
+          );
+          projectWorldToScreen(boardFloorRef, tmpScreen);
+          const boardDropY = Math.max(tmpScreen.y, simState.boardScreenBottomY - 12);
           simState.particles.spawnFizzBubble(spawnScreenX, spawnScreenY);
-          if (Math.random() < 0.55) {
+          if (Math.random() < 0.6) {
             simState.particles.spawnLemonDrip(spawnScreenX, spawnScreenY, boardDropY);
           }
           audio.playMicroAccent('fizz');
         }
       } else if (tool === 'razor') {
-        stampScratchCtx.clearRect(0, 0, bw, bh);
-        stampScratchCtx.save();
-        stampScratchCtx.translate(lx, ly);
-        stampScratchCtx.rotate(dragAngle + Math.PI * 0.5);
-        const rx = radiusPx;
-        const ry = radiusPx * 0.72;
-        const eg = stampScratchCtx.createRadialGradient(0, 0, 2, 0, 0, rx);
-        eg.addColorStop(0, 'rgba(255,255,255,1)');
-        eg.addColorStop(0.78, 'rgba(255,255,255,0.9)');
-        eg.addColorStop(1, 'rgba(255,255,255,0)');
-        stampScratchCtx.fillStyle = eg;
-        stampScratchCtx.scale(1, ry / rx);
-        stampScratchCtx.beginPath();
-        stampScratchCtx.arc(0, 0, rx, 0, Math.PI * 2);
-        stampScratchCtx.fill();
-        stampScratchCtx.restore();
-
-        const stampData = stampScratchCtx.getImageData(0, 0, bw, bh).data;
         const crustImg = crustCtx.getImageData(x0, y0, bw, bh);
         const softLayerImg = softLayerCtx.getImageData(x0, y0, bw, bh);
         const softenImg = softenCtx.getImageData(x0, y0, bw, bh);
         const medImg = medCtx.getImageData(x0, y0, bw, bh);
+        const wetImg = simState.hasWetGlow ? wetCtx.getImageData(x0, y0, bw, bh) : null;
+        cachedCrustImg = crustImg;
+        cachedSoftenImg = softenImg;
+        cachedMedImg = medImg;
+        let crustChanged = false;
+        let medChanged = false;
 
-        let wasteR = 0;
-        let wasteG = 0;
-        let wasteB = 0;
-        let wasteWeight = 0;
+        let crustWasteR = 0;
+        let crustWasteG = 0;
+        let crustWasteB = 0;
+        let crustWasteWeight = 0;
+        let medWasteR = 0;
+        let medWasteG = 0;
+        let medWasteB = 0;
+        let medWasteWeight = 0;
 
         for (let py = 0; py < bh; py++) {
-          const ayRow = (y0 + py) * ATLAS_SIZE + x0;
+          const ay = y0 + py;
+          const ayRow = ay * ATLAS_SIZE + x0;
           for (let px = 0; px < bw; px++) {
-            const pIdx = (py * bw + px) * 4;
-            const sA = stampData[pIdx + 3];
-            if (sA === 0) continue;
             if (heavyMask[ayRow + px] === 0) continue;
-            const w = sA / 255;
+            if (activeGroupId !== 0 && partOwnerMask[ayRow + px] !== activeGroupId) {
+              continue;
+            }
+            const dSq = computeMinDistSqToPolyline(x0 + px, ay, pts);
+            if (dSq > rSq) continue;
 
+            const t = Math.max(0, Math.min(1, 1 - Math.sqrt(dSq) * invR));
+            const smooth = t * t * (3 - 2 * t);
+            const w = Math.min(1, smooth * 1.18);
+            if (w <= 0.01) continue;
+
+            const pIdx = (py * bw + px) * 4;
             const cA = crustImg.data[pIdx + 3];
+            const softA = softenImg.data[pIdx + 3];
+            const isSoft = softA > 65;
+
             if (cA > 0) {
-              const softA = softenImg.data[pIdx + 3];
-              const isSoft = softA > 65;
-              const peelRate = isSoft ? 0.98 : 0.25;
-              const delta = Math.max(isSoft ? 28 : 6, Math.round(cA * peelRate * w));
+              const peelRate = (isSoft ? 0.98 : 0.28) * wearScale;
+              const minDelta = Math.max(2, Math.round((isSoft ? 28 : 7) * wearScale));
+              const delta = Math.max(minDelta, Math.round(cA * peelRate * w));
               const nextCA = Math.max(0, cA - delta);
               const removed = (cA - nextCA) / 255;
 
               if (removed > 0) {
                 const softBlend = softA / 255;
-                const pixR =
+                let pixR =
                   crustImg.data[pIdx] * (1 - softBlend) +
                   softLayerImg.data[pIdx] * softBlend;
-                const pixG =
+                let pixG =
                   crustImg.data[pIdx + 1] * (1 - softBlend) +
                   softLayerImg.data[pIdx + 1] * softBlend;
-                const pixB =
+                let pixB =
                   crustImg.data[pIdx + 2] * (1 - softBlend) +
                   softLayerImg.data[pIdx + 2] * softBlend;
-                wasteR += pixR * removed;
-                wasteG += pixG * removed;
-                wasteB += pixB * removed;
-                wasteWeight += removed;
+                if (wetImg) {
+                  const wetA = wetImg.data[pIdx + 3] / 255;
+                  if (wetA > 0) {
+                    pixR = pixR * (1 - wetA) + wetImg.data[pIdx] * wetA;
+                    pixG = pixG * (1 - wetA) + wetImg.data[pIdx + 1] * wetA;
+                    pixB = pixB * (1 - wetA) + wetImg.data[pIdx + 2] * wetA;
+                  }
+                }
+                crustWasteR += pixR * removed;
+                crustWasteG += pixG * removed;
+                crustWasteB += pixB * removed;
+                crustWasteWeight += removed;
               }
 
-              crustImg.data[pIdx + 3] = nextCA;
-              if (nextCA <= 8) {
-                crustImg.data[pIdx + 3] = 0;
-                softenImg.data[pIdx + 3] = 0;
-              } else {
-                softenImg.data[pIdx + 3] = Math.round(softA * (nextCA / cA));
-              }
+              crustImg.data[pIdx + 3] = nextCA <= 8 ? 0 : nextCA;
               crustRemoved += removed;
               if (isSoft) softenedCrustRemoved += removed;
               else hardCrustHit += removed;
               activityPixels++;
+              crustChanged = true;
             } else if (medImg.data[pIdx + 3] > 20) {
-              // Wrong-layer ~20% blade scrape on exposed medium rust
+              // Scrape on exposed medium rust—noticeably smoother if lemon-softened
               const mA = medImg.data[pIdx + 3];
-              const dm = Math.max(4, Math.round(mA * 0.2 * w));
+              const rustScrapeRate = (isSoft ? 0.42 : 0.22) * wearScale;
+              const minMDelta = Math.max(2, Math.round(4 * wearScale));
+              const dm = Math.max(minMDelta, Math.round(mA * rustScrapeRate * w));
               const nextMA = mA - dm <= 10 ? 0 : mA - dm;
               const removedRust = (mA - nextMA) / 255;
               if (removedRust > 0) {
                 medImg.data[pIdx + 3] = nextMA;
+                softenImg.data[pIdx + 3] = Math.round(softA * (nextMA / mA));
                 rustRemoved += removedRust;
-                wasteR += medImg.data[pIdx] * removedRust;
-                wasteG += medImg.data[pIdx + 1] * removedRust;
-                wasteB += medImg.data[pIdx + 2] * removedRust;
-                wasteWeight += removedRust;
+                let pixR = medImg.data[pIdx];
+                let pixG = medImg.data[pIdx + 1];
+                let pixB = medImg.data[pIdx + 2];
+                if (wetImg) {
+                  const wetA = wetImg.data[pIdx + 3] / 255;
+                  if (wetA > 0) {
+                    pixR = pixR * (1 - wetA) + wetImg.data[pIdx] * wetA;
+                    pixG = pixG * (1 - wetA) + wetImg.data[pIdx + 1] * wetA;
+                    pixB = pixB * (1 - wetA) + wetImg.data[pIdx + 2] * wetA;
+                  }
+                }
+                medWasteR += pixR * removedRust;
+                medWasteG += pixG * removedRust;
+                medWasteB += pixB * removedRust;
+                medWasteWeight += removedRust;
                 activityPixels++;
+                medChanged = true;
               }
             }
           }
         }
 
-        crustCtx.putImageData(crustImg, x0, y0);
-        softenCtx.putImageData(softenImg, x0, y0);
-        medCtx.putImageData(medImg, x0, y0);
+        if (crustChanged) crustCtx.putImageData(crustImg, x0, y0);
+        if (medChanged) softenCtx.putImageData(softenImg, x0, y0);
+        if (medChanged) medCtx.putImageData(medImg, x0, y0);
+        if (crustChanged || medChanged) {
+          anyTextureModified = true;
+          dirtyState.pbr = true;
+          dirtyState.bump = true;
+        }
 
         const scrapedMass = crustRemoved + rustRemoved * 0.55;
-        if (scrapedMass > 0 && wasteWeight > 0) {
-          const avgR = Math.max(0, Math.min(255, Math.round(wasteR / wasteWeight)));
-          const avgG = Math.max(0, Math.min(255, Math.round(wasteG / wasteWeight)));
-          const avgB = Math.max(0, Math.min(255, Math.round(wasteB / wasteWeight)));
+        const useCrustPalette = crustWasteWeight > 0.08;
+        const activeR = useCrustPalette ? crustWasteR : medWasteR;
+        const activeG = useCrustPalette ? crustWasteG : medWasteG;
+        const activeB = useCrustPalette ? crustWasteB : medWasteB;
+        const activeWeight = useCrustPalette ? crustWasteWeight : medWasteWeight;
+        if (scrapedMass > 0 && activeWeight > 0) {
+          const scrapColors = computeScrapColorFromTotals(
+            activeR,
+            activeG,
+            activeB,
+            activeWeight,
+          );
           simState.curlWasteAccum += scrapedMass;
           simState.flakeWasteAccum += scrapedMass;
 
-          const curlBudget = consumeScrapMass(simState.curlWasteAccum, 150, 3);
+          const curlBudget = consumeScrapMass(simState.curlWasteAccum, 150, 4);
           simState.curlWasteAccum = curlBudget.remainder;
           if (curlBudget.count > 0) {
             const dragDirX = dragDist > 0.5 ? dx / dragDist : 0;
@@ -884,57 +1119,37 @@ export function RestorationCanvas({
               simState.waste3d.spawnCurlStrip(
                 pointer.hitWorldPos,
                 dragDirX,
-                avgR,
-                avgG,
-                avgB,
+                scrapColors.r,
+                scrapColors.g,
+                scrapColors.b,
               );
             }
             audio.playMicroAccent('flake');
           }
 
-          const flakeBudget = consumeScrapMass(simState.flakeWasteAccum, 120, 4);
+          const flakeBudget = consumeScrapMass(simState.flakeWasteAccum, 120, 5);
           simState.flakeWasteAccum = flakeBudget.remainder;
           for (let k = 0; k < flakeBudget.count; k++) {
             simState.waste3d.spawnRustFlake(
               pointer.hitWorldPos,
-              Math.max(0, avgR - 8),
-              Math.max(0, avgG - 5),
-              Math.max(0, avgB - 3),
+              scrapColors.r,
+              scrapColors.g,
+              scrapColors.b,
             );
           }
         }
       } else if (tool === 'brush') {
-        stampScratchCtx.clearRect(0, 0, bw, bh);
-        stampScratchCtx.save();
-        stampScratchCtx.translate(lx, ly);
-        stampScratchCtx.rotate(dragAngle);
-
-        const bg = stampScratchCtx.createRadialGradient(0, 0, 2, 0, 0, radiusPx);
-        bg.addColorStop(0, 'rgba(255,255,255,0.92)');
-        bg.addColorStop(0.75, 'rgba(255,255,255,0.72)');
-        bg.addColorStop(1, 'rgba(255,255,255,0)');
-        stampScratchCtx.fillStyle = bg;
-        stampScratchCtx.beginPath();
-        stampScratchCtx.arc(0, 0, radiusPx, 0, Math.PI * 2);
-        stampScratchCtx.fill();
-
-        stampScratchCtx.strokeStyle = 'rgba(255,255,255,0.62)';
-        stampScratchCtx.lineWidth = 2;
-        for (let b = -3; b <= 3; b++) {
-          const by = b * (radiusPx * 0.2);
-          stampScratchCtx.beginPath();
-          stampScratchCtx.moveTo(-radiusPx * 0.72, by);
-          stampScratchCtx.lineTo(radiusPx * 0.72, by + (Math.random() - 0.5) * 3);
-          stampScratchCtx.stroke();
-        }
-        stampScratchCtx.restore();
-
-        const stampData = stampScratchCtx.getImageData(0, 0, bw, bh).data;
         const crustImg = crustCtx.getImageData(x0, y0, bw, bh);
         const softLayerImg = softLayerCtx.getImageData(x0, y0, bw, bh);
         const softenImg = softenCtx.getImageData(x0, y0, bw, bh);
         const medImg = medCtx.getImageData(x0, y0, bw, bh);
-        const tarnishImg = tarnishCtx.getImageData(x0, y0, bw, bh);
+        const wetImg = simState.hasWetGlow ? wetCtx.getImageData(x0, y0, bw, bh) : null;
+        cachedCrustImg = crustImg;
+        cachedSoftenImg = softenImg;
+        cachedMedImg = medImg;
+        let crustChanged = false;
+        let softenChanged = false;
+        let medChanged = false;
 
         let wasteR = 0;
         let wasteG = 0;
@@ -942,86 +1157,123 @@ export function RestorationCanvas({
         let wasteWeight = 0;
 
         for (let py = 0; py < bh; py++) {
-          const ayRow = (y0 + py) * ATLAS_SIZE + x0;
+          const ay = y0 + py;
+          const ayRow = ay * ATLAS_SIZE + x0;
           for (let px = 0; px < bw; px++) {
-            const pIdx = (py * bw + px) * 4;
-            const sA = stampData[pIdx + 3];
-            if (sA === 0) continue;
             if (heavyMask[ayRow + px] === 0) continue;
-            const w = sA / 255;
+            if (activeGroupId !== 0 && partOwnerMask[ayRow + px] !== activeGroupId) {
+              continue;
+            }
+            const ax = x0 + px;
+            const dSq = computeMinDistSqToPolyline(ax, ay, pts);
+            if (dSq > rSq) continue;
 
+            const t = Math.max(0, Math.min(1, 1 - Math.sqrt(dSq) * invR));
+            const smooth = t * t * (3 - 2 * t);
+            // Subtle deterministic wire-bristle texture along drag normal for authentic tactile sweep
+            const across = ax * normX + ay * normY;
+            const bristleGrain = 0.86 + 0.14 * Math.cos(across * 0.48);
+            const w = Math.min(1, smooth * bristleGrain * 1.15);
+            if (w <= 0.01) continue;
+
+            const pIdx = (py * bw + px) * 4;
             const cA = crustImg.data[pIdx + 3];
             const softA = softenImg.data[pIdx + 3];
+            const isSoft = softA > 65;
 
             if (cA > 0) {
-              // ~18% wrong-layer abrasion on hard crust, faster on soaked crust
-              const crustRate = softA > 110 ? 0.34 : 0.18;
-              const dc = Math.max(3, Math.round(cA * crustRate * w));
+              const crustRate = (isSoft ? 0.48 : 0.2) * wearScale;
+              const minCDelta = Math.max(2, Math.round(3 * wearScale));
+              const dc = Math.max(minCDelta, Math.round(cA * crustRate * w));
               const nextCA = cA - dc <= 8 ? 0 : cA - dc;
               const removedCrust = (cA - nextCA) / 255;
               if (removedCrust > 0) {
                 const softBlend = softA / 255;
-                wasteR +=
-                  (crustImg.data[pIdx] * (1 - softBlend) +
-                    softLayerImg.data[pIdx] * softBlend) *
-                  removedCrust;
-                wasteG +=
-                  (crustImg.data[pIdx + 1] * (1 - softBlend) +
-                    softLayerImg.data[pIdx + 1] * softBlend) *
-                  removedCrust;
-                wasteB +=
-                  (crustImg.data[pIdx + 2] * (1 - softBlend) +
-                    softLayerImg.data[pIdx + 2] * softBlend) *
-                  removedCrust;
+                let pixR =
+                  crustImg.data[pIdx] * (1 - softBlend) +
+                  softLayerImg.data[pIdx] * softBlend;
+                let pixG =
+                  crustImg.data[pIdx + 1] * (1 - softBlend) +
+                  softLayerImg.data[pIdx + 1] * softBlend;
+                let pixB =
+                  crustImg.data[pIdx + 2] * (1 - softBlend) +
+                  softLayerImg.data[pIdx + 2] * softBlend;
+                if (wetImg) {
+                  const wetA = wetImg.data[pIdx + 3] / 255;
+                  if (wetA > 0) {
+                    pixR = pixR * (1 - wetA) + wetImg.data[pIdx] * wetA;
+                    pixG = pixG * (1 - wetA) + wetImg.data[pIdx + 1] * wetA;
+                    pixB = pixB * (1 - wetA) + wetImg.data[pIdx + 2] * wetA;
+                  }
+                }
+                wasteR += pixR * removedCrust;
+                wasteG += pixG * removedCrust;
+                wasteB += pixB * removedCrust;
                 wasteWeight += removedCrust;
               }
               crustImg.data[pIdx + 3] = nextCA;
-              if (nextCA === 0) softenImg.data[pIdx + 3] = 0;
               crustRemoved += removedCrust;
               activityPixels++;
+              if (nextCA !== cA) crustChanged = true;
             }
 
             const updatedCA = crustImg.data[pIdx + 3];
             if (updatedCA < 120) {
               const mA = medImg.data[pIdx + 3];
               if (mA > 0) {
-                const rate = updatedCA < 35 ? 0.94 : 0.56;
-                const dm = Math.max(16, Math.round(mA * rate * w));
+                const rate =
+                  (updatedCA < 35
+                    ? isSoft
+                      ? 0.98
+                      : 0.78
+                    : isSoft
+                      ? 0.78
+                      : 0.44) * wearScale;
+                const minMDelta = Math.max(3, Math.round((isSoft ? 22 : 14) * wearScale));
+                const dm = Math.max(minMDelta, Math.round(mA * rate * w));
                 const nextMA = mA - dm <= 8 ? 0 : mA - dm;
                 const removedRust = (mA - nextMA) / 255;
                 if (removedRust > 0) {
-                  wasteR += medImg.data[pIdx] * removedRust;
-                  wasteG += medImg.data[pIdx + 1] * removedRust;
-                  wasteB += medImg.data[pIdx + 2] * removedRust;
+                  let pixR = medImg.data[pIdx];
+                  let pixG = medImg.data[pIdx + 1];
+                  let pixB = medImg.data[pIdx + 2];
+                  if (wetImg) {
+                    const wetA = wetImg.data[pIdx + 3] / 255;
+                    if (wetA > 0) {
+                      pixR = pixR * (1 - wetA) + wetImg.data[pIdx] * wetA;
+                      pixG = pixG * (1 - wetA) + wetImg.data[pIdx + 1] * wetA;
+                      pixB = pixB * (1 - wetA) + wetImg.data[pIdx + 2] * wetA;
+                    }
+                  }
+                  wasteR += pixR * removedRust;
+                  wasteG += pixG * removedRust;
+                  wasteB += pixB * removedRust;
                   wasteWeight += removedRust;
+                  medChanged = true;
                 }
                 medImg.data[pIdx + 3] = nextMA;
+                if (updatedCA === 0 && softA > 0) {
+                  softenImg.data[pIdx + 3] =
+                    nextMA === 0 ? 0 : Math.round(softA * (nextMA / mA));
+                  softenChanged = true;
+                }
                 rustRemoved += removedRust;
                 activityPixels++;
-              } else if (tarnishImg.data[pIdx + 3] > 24) {
-                const prevTA = tarnishImg.data[pIdx + 3];
-                const dt = Math.max(3, Math.round(prevTA * 0.18 * w));
-                const nextTA = prevTA - dt <= 10 ? 0 : prevTA - dt;
-                if (nextTA < prevTA) {
-                  const tr = (prevTA - nextTA) / 255;
-                  tarnishImg.data[pIdx + 3] = nextTA;
-                  tarnishRemoved += tr;
-                  wasteR += tarnishImg.data[pIdx] * tr * 0.6;
-                  wasteG += tarnishImg.data[pIdx + 1] * tr * 0.6;
-                  wasteB += tarnishImg.data[pIdx + 2] * tr * 0.6;
-                  wasteWeight += tr * 0.6;
-                }
               }
             }
           }
         }
 
-        crustCtx.putImageData(crustImg, x0, y0);
-        softenCtx.putImageData(softenImg, x0, y0);
-        medCtx.putImageData(medImg, x0, y0);
-        tarnishCtx.putImageData(tarnishImg, x0, y0);
+        if (crustChanged) crustCtx.putImageData(crustImg, x0, y0);
+        if (softenChanged) softenCtx.putImageData(softenImg, x0, y0);
+        if (medChanged) medCtx.putImageData(medImg, x0, y0);
+        if (crustChanged || softenChanged || medChanged) anyTextureModified = true;
+        if (crustChanged || medChanged) {
+          dirtyState.pbr = true;
+          dirtyState.bump = true;
+        }
 
-        const brushedMass = crustRemoved + rustRemoved + tarnishRemoved * 0.35;
+        const brushedMass = crustRemoved + rustRemoved;
         if (brushedMass > 0 && wasteWeight > 0) {
           const scrapColors = computeScrapColorFromTotals(
             wasteR,
@@ -1029,16 +1281,18 @@ export function RestorationCanvas({
             wasteB,
             wasteWeight,
           );
-          if (brushedMass > 0.4 && Math.random() < 0.72) {
+          if (brushedMass > 0.4 && Math.random() < 0.78) {
             simState.particles.spawnDustPuff(
               spawnScreenX,
               spawnScreenY,
               scrapColors.color,
+              scrapColors.midRgba,
+              scrapColors.outerRgba,
             );
           }
 
           simState.brushWasteAccum += brushedMass;
-          const dustBudget = consumeScrapMass(simState.brushWasteAccum, 90, 5);
+          const dustBudget = consumeScrapMass(simState.brushWasteAccum, 90, 6);
           simState.brushWasteAccum = dustBudget.remainder;
           if (dustBudget.count > 0) {
             const dirX = dragDist > 0.5 ? dx / dragDist : 0;
@@ -1058,48 +1312,64 @@ export function RestorationCanvas({
         const medImg = medCtx.getImageData(x0, y0, bw, bh);
         const tarnishImg = tarnishCtx.getImageData(x0, y0, bw, bh);
         const polishImg = polishCtx.getImageData(x0, y0, bw, bh);
+        cachedCrustImg = crustImg;
+        cachedMedImg = medImg;
+        cachedTarnishImg = tarnishImg;
+        cachedPolishImg = polishImg;
+        let crustChanged = false;
+        let medChanged = false;
+        let tarnishChanged = false;
+        let polishChanged = false;
 
-        const rSq = radiusPx * radiusPx;
         for (let py = 0; py < bh; py++) {
-          const dyPx = py - ly;
-          const ayRow = (y0 + py) * ATLAS_SIZE + x0;
+          const ay = y0 + py;
+          const ayRow = ay * ATLAS_SIZE + x0;
           for (let px = 0; px < bw; px++) {
-            const dxPx = px - lx;
-            const dSq = dxPx * dxPx + dyPx * dyPx;
-            if (dSq > rSq) continue;
             if (heavyMask[ayRow + px] === 0) continue;
+            if (activeGroupId !== 0 && partOwnerMask[ayRow + px] !== activeGroupId) {
+              continue;
+            }
+            const dSq = computeMinDistSqToPolyline(x0 + px, ay, pts);
+            if (dSq > rSq) continue;
 
-            const w = Math.min(1, (1 - dSq / rSq) * 1.45);
+            const t = Math.max(0, Math.min(1, 1 - Math.sqrt(dSq) * invR));
+            const smooth = t * t * (3 - 2 * t);
+            const w = Math.min(1, smooth * 1.25);
             const pIdx = (py * bw + px) * 4;
             const cA = crustImg.data[pIdx + 3];
             const mA = medImg.data[pIdx + 3];
 
             if (cA > 85) {
-              // Wrong-layer ~16% buff erosion on heavy crust
-              const dc = Math.max(2, Math.round(cA * 0.16 * w));
+              const dc = Math.max(2, Math.round(cA * 0.2 * wearScale * w));
               const nextCA = cA - dc <= 10 ? 0 : cA - dc;
               crustImg.data[pIdx + 3] = nextCA;
               crustRemoved += (cA - nextCA) / 255;
               activityPixels++;
+              if (nextCA !== cA) crustChanged = true;
             } else if (mA > 95) {
-              // Wrong-layer ~18% buff erosion on medium rust
-              const dm = Math.max(3, Math.round(mA * 0.18 * w));
+              const dm = Math.max(2, Math.round(mA * 0.22 * wearScale * w));
               const nextMA = mA - dm <= 10 ? 0 : mA - dm;
               medImg.data[pIdx + 3] = nextMA;
               rustRemoved += (mA - nextMA) / 255;
               activityPixels++;
+              if (nextMA !== mA) medChanged = true;
             } else {
               const tA = tarnishImg.data[pIdx + 3];
               if (tA > 0) {
-                const dt = Math.max(16, Math.round(tA * 0.94 * w));
+                const minTDelta = Math.max(4, Math.round(16 * wearScale));
+                const dt = Math.max(minTDelta, Math.round(tA * 0.96 * wearScale * w));
                 const nextTA = tA - dt <= 8 ? 0 : tA - dt;
                 tarnishImg.data[pIdx + 3] = nextTA;
                 tarnishRemoved += (tA - nextTA) / 255;
                 activityPixels++;
+                if (nextTA !== tA) tarnishChanged = true;
               }
-              if (tarnishImg.data[pIdx + 3] < 140) {
+              if (tarnishImg.data[pIdx + 3] < 95) {
                 const prevP = polishImg.data[pIdx + 3];
-                const nextP = Math.min(255, prevP + Math.round(230 * w));
+                const nextP = Math.min(
+                  255,
+                  prevP + Math.max(w > 0.02 ? 6 : 0, Math.round(250 * wearScale * w)),
+                );
                 if (nextP > prevP) {
                   polishImg.data[pIdx] = 255;
                   polishImg.data[pIdx + 1] = 255;
@@ -1107,89 +1377,117 @@ export function RestorationCanvas({
                   polishImg.data[pIdx + 3] = nextP;
                   polishAdded += (nextP - prevP) / 255;
                   activityPixels++;
+                  polishChanged = true;
                 }
               }
             }
           }
         }
 
-        crustCtx.putImageData(crustImg, x0, y0);
-        medCtx.putImageData(medImg, x0, y0);
-        tarnishCtx.putImageData(tarnishImg, x0, y0);
-        polishCtx.putImageData(polishImg, x0, y0);
+        if (crustChanged) crustCtx.putImageData(crustImg, x0, y0);
+        if (medChanged) medCtx.putImageData(medImg, x0, y0);
+        if (tarnishChanged) tarnishCtx.putImageData(tarnishImg, x0, y0);
+        if (polishChanged) polishCtx.putImageData(polishImg, x0, y0);
+        if (crustChanged || medChanged || tarnishChanged || polishChanged) {
+          anyTextureModified = true;
+          dirtyState.pbr = true;
+        }
+        if (crustChanged || medChanged) {
+          dirtyState.bump = true;
+        }
 
-        if ((polishAdded > 1.2 || tarnishRemoved > 1.5) && Math.random() < 0.65) {
+        if ((polishAdded > 0.6 || tarnishRemoved > 0.6) && Math.random() < 0.82) {
           simState.particles.spawnPolishSparkle(spawnScreenX, spawnScreenY);
         }
       } else if (tool === 'laser') {
         const crustImg = crustCtx.getImageData(x0, y0, bw, bh);
         const medImg = medCtx.getImageData(x0, y0, bw, bh);
-        const tarnishImg = tarnishCtx.getImageData(x0, y0, bw, bh);
         const dotsImg = dotsCtx.getImageData(x0, y0, bw, bh);
+        cachedCrustImg = crustImg;
+        cachedMedImg = medImg;
+        let crustChanged = false;
+        let medChanged = false;
+        let dotsChanged = false;
 
-        const rSq = radiusPx * radiusPx;
         for (let py = 0; py < bh; py++) {
-          const dyPx = py - ly;
-          const ayRow = (y0 + py) * ATLAS_SIZE + x0;
+          const ay = y0 + py;
+          const ayRow = ay * ATLAS_SIZE + x0;
           for (let px = 0; px < bw; px++) {
-            const dxPx = px - lx;
-            const dSq = dxPx * dxPx + dyPx * dyPx;
+            const owner = partOwnerMask[ayRow + px];
+            if (owner === 0) continue;
+            if (activeGroupId !== 0 && owner !== activeGroupId) continue;
+            const dSq = computeMinDistSqToPolyline(x0 + px, ay, pts);
             if (dSq > rSq) continue;
 
-            const w = 1 - dSq / rSq;
+            const t = Math.max(0, Math.min(1, 1 - Math.sqrt(dSq) * invR));
+            const w = t * t * (3 - 2 * t);
             const pIdx = (py * bw + px) * 4;
             const cA = crustImg.data[pIdx + 3];
             const mA = medImg.data[pIdx + 3];
-            const tA = tarnishImg.data[pIdx + 3];
 
             if (heavyMask[ayRow + px] === 1 && cA >= 95) {
-              const dc = Math.max(3, Math.round(cA * 0.18 * w));
+              const dc = Math.max(2, Math.round(cA * 0.22 * wearScale * w));
               const nextCA = cA - dc <= 10 ? 0 : cA - dc;
               crustImg.data[pIdx + 3] = nextCA;
               crustRemoved += (cA - nextCA) / 255;
               activityPixels++;
+              if (nextCA !== cA) crustChanged = true;
             } else if (heavyMask[ayRow + px] === 1 && mA >= 105) {
-              const dm = Math.max(3, Math.round(mA * 0.18 * w));
+              const dm = Math.max(2, Math.round(mA * 0.22 * wearScale * w));
               const nextMA = mA - dm <= 10 ? 0 : mA - dm;
               medImg.data[pIdx + 3] = nextMA;
               rustRemoved += (mA - nextMA) / 255;
               activityPixels++;
-            } else if (tA < 135) {
+              if (nextMA !== mA) medChanged = true;
+            } else {
               const dA = dotsImg.data[pIdx + 3];
               if (dA > 0) {
-                const dd = Math.max(28, Math.round(dA * 0.95 * (0.35 + 0.65 * w)));
+                const dotRate = 0.45 + 0.52 * wearScale;
+                const minDotDelta = Math.max(12, Math.round(28 * wearScale));
+                const dd = Math.max(minDotDelta, Math.round(dA * dotRate * (0.4 + 0.6 * w)));
                 const nextDA = dA - dd <= 10 ? 0 : dA - dd;
                 dotsImg.data[pIdx + 3] = nextDA;
                 dotsRemoved += (dA - nextDA) / 255;
                 activityPixels++;
+                if (nextDA !== dA) dotsChanged = true;
               }
             }
           }
         }
 
-        crustCtx.putImageData(crustImg, x0, y0);
-        medCtx.putImageData(medImg, x0, y0);
-        dotsCtx.putImageData(dotsImg, x0, y0);
+        if (crustChanged) crustCtx.putImageData(crustImg, x0, y0);
+        if (medChanged) medCtx.putImageData(medImg, x0, y0);
+        if (dotsChanged) dotsCtx.putImageData(dotsImg, x0, y0);
+        if (crustChanged || medChanged || dotsChanged) anyTextureModified = true;
+        if (crustChanged || medChanged) {
+          dirtyState.pbr = true;
+          dirtyState.bump = true;
+        }
 
         if (dotsRemoved > 0.25 || crustRemoved > 0.8 || rustRemoved > 0.8) {
-          const sparkCount = Math.min(4, Math.max(1, Math.ceil(dotsRemoved * 0.45)));
+          const sparkCount = Math.min(5, Math.max(1, Math.ceil(dotsRemoved * 0.45)));
           for (let k = 0; k < sparkCount; k++) {
             simState.particles.spawnLaserSpark(spawnScreenX, spawnScreenY);
           }
-          if (Math.random() < 0.72) {
+          if (Math.random() < 0.78) {
             simState.particles.spawnLaserSmokeWisp(spawnScreenX, spawnScreenY);
           }
           audio.playMicroAccent('zap');
         }
       }
 
-      // Easily cleanable pass for edges, thickness width, and inner portions (single-swipe wipe with any non-laser tool)
-      if (tool !== 'laser') {
+      // Easily cleanable pass for edges, thickness width, and inner portions (never cleaned directly by lemon or laser)
+      if (tool !== 'laser' && tool !== 'lemon') {
         let touchesEasy = false;
         for (let py = 0; py < bh && !touchesEasy; py++) {
           const ayRow = (y0 + py) * ATLAS_SIZE + x0;
           for (let px = 0; px < bw; px++) {
-            if (heavyMask[ayRow + px] === 0) {
+            const owner = partOwnerMask[ayRow + px];
+            if (
+              owner !== 0 &&
+              heavyMask[ayRow + px] === 0 &&
+              (activeGroupId === 0 || owner === activeGroupId)
+            ) {
               touchesEasy = true;
               break;
             }
@@ -1198,78 +1496,157 @@ export function RestorationCanvas({
 
         if (touchesEasy) {
           const easyMedImg = medCtx.getImageData(x0, y0, bw, bh);
-          const easyTarnImg = tarnishCtx.getImageData(x0, y0, bw, bh);
-          const easyPolImg = polishCtx.getImageData(x0, y0, bw, bh);
+          const easyWetImg = simState.hasWetGlow ? wetCtx.getImageData(x0, y0, bw, bh) : null;
+          const easyTarnImg = tool === 'cloth' ? tarnishCtx.getImageData(x0, y0, bw, bh) : null;
+          const easyPolImg = tool === 'cloth' ? polishCtx.getImageData(x0, y0, bw, bh) : null;
           const erSq = easyRadiusPx * easyRadiusPx;
+          const invER = 1 / Math.max(1, easyRadiusPx);
           let easyWipedRust = 0;
+          let easyWasteR = 0;
+          let easyWasteG = 0;
+          let easyWasteB = 0;
+          let easyWasteWeight = 0;
           let easyDirty = false;
+          let easyTarnishDirty = false;
 
           for (let py = 0; py < bh; py++) {
-            const dyPx = py - ly;
-            const ayRow = (y0 + py) * ATLAS_SIZE + x0;
+            const ay = y0 + py;
+            const ayRow = ay * ATLAS_SIZE + x0;
             for (let px = 0; px < bw; px++) {
-              if (heavyMask[ayRow + px] === 1) continue;
-              const dxPx = px - lx;
-              const dSq = dxPx * dxPx + dyPx * dyPx;
+              const owner = partOwnerMask[ayRow + px];
+              if (owner === 0 || heavyMask[ayRow + px] === 1) continue;
+              if (activeGroupId !== 0 && owner !== activeGroupId) continue;
+              const dSq = computeMinDistSqToPolyline(x0 + px, ay, pts);
               if (dSq > erSq) continue;
 
-              const w = Math.max(0.25, 1 - dSq / erSq);
+              const t = Math.max(0, Math.min(1, 1 - Math.sqrt(dSq) * invER));
+              const w = Math.max(0.3, t * t * (3 - 2 * t));
               const pIdx = (py * bw + px) * 4;
 
               const mA = easyMedImg.data[pIdx + 3];
               if (mA > 0) {
-                const dm = Math.max(48, Math.round(mA * (0.65 + 0.35 * w)));
+                const minEasyM = Math.max(8, Math.round(52 * easyScale));
+                const dm = Math.max(minEasyM, Math.round(mA * (0.72 + 0.28 * w) * easyScale));
                 const nextMA = mA - dm <= 12 ? 0 : mA - dm;
                 easyMedImg.data[pIdx + 3] = nextMA;
                 const removedR = (mA - nextMA) / 255;
+                if (removedR > 0) {
+                  let pixR = easyMedImg.data[pIdx];
+                  let pixG = easyMedImg.data[pIdx + 1];
+                  let pixB = easyMedImg.data[pIdx + 2];
+                  if (easyWetImg) {
+                    const wetA = easyWetImg.data[pIdx + 3] / 255;
+                    if (wetA > 0) {
+                      pixR = pixR * (1 - wetA) + easyWetImg.data[pIdx] * wetA;
+                      pixG = pixG * (1 - wetA) + easyWetImg.data[pIdx + 1] * wetA;
+                      pixB = pixB * (1 - wetA) + easyWetImg.data[pIdx + 2] * wetA;
+                    }
+                  }
+                  easyWasteR += pixR * removedR;
+                  easyWasteG += pixG * removedR;
+                  easyWasteB += pixB * removedR;
+                  easyWasteWeight += removedR;
+                }
                 rustRemoved += removedR;
                 easyWipedRust += removedR;
                 activityPixels++;
                 easyDirty = true;
               }
 
-              const tA = easyTarnImg.data[pIdx + 3];
-              if (tA > 0) {
-                const dt = Math.max(48, Math.round(tA * (0.65 + 0.35 * w)));
-                easyTarnImg.data[pIdx + 3] = tA - dt <= 12 ? 0 : tA - dt;
-                activityPixels++;
-                easyDirty = true;
-              }
-
-              if (easyTarnImg.data[pIdx + 3] < 95 && easyPolImg.data[pIdx + 3] < 255) {
-                const prevP = easyPolImg.data[pIdx + 3];
-                const nextP = Math.min(255, prevP + Math.round(180 * w));
-                if (nextP > prevP) {
-                  easyPolImg.data[pIdx] = 255;
-                  easyPolImg.data[pIdx + 1] = 255;
-                  easyPolImg.data[pIdx + 2] = 255;
-                  easyPolImg.data[pIdx + 3] = nextP;
-                  polishAdded += (nextP - prevP) / 255;
+              if (tool === 'cloth' && easyTarnImg && easyPolImg) {
+                const tA = easyTarnImg.data[pIdx + 3];
+                if (tA > 0) {
+                  const minEasyT = Math.max(8, Math.round(52 * easyScale));
+                  const dt = Math.max(minEasyT, Math.round(tA * (0.72 + 0.28 * w) * easyScale));
+                  const nextTA = tA - dt <= 10 ? 0 : tA - dt;
+                  easyTarnImg.data[pIdx + 3] = nextTA;
+                  tarnishRemoved += (tA - nextTA) / 255;
                   activityPixels++;
                   easyDirty = true;
+                  easyTarnishDirty = true;
+                }
+
+                if (easyTarnImg.data[pIdx + 3] < 95 && easyPolImg.data[pIdx + 3] < 255) {
+                  const prevP = easyPolImg.data[pIdx + 3];
+                  const nextP = Math.min(
+                    255,
+                    prevP + Math.max(8, Math.round(230 * easyScale * w)),
+                  );
+                  if (nextP > prevP) {
+                    easyPolImg.data[pIdx] = 255;
+                    easyPolImg.data[pIdx + 1] = 255;
+                    easyPolImg.data[pIdx + 2] = 255;
+                    easyPolImg.data[pIdx + 3] = nextP;
+                    polishAdded += (nextP - prevP) / 255;
+                    activityPixels++;
+                    easyDirty = true;
+                    easyTarnishDirty = true;
+                  }
                 }
               }
             }
           }
 
-          if (easyDirty) {
+            if (easyDirty) {
             medCtx.putImageData(easyMedImg, x0, y0);
-            tarnishCtx.putImageData(easyTarnImg, x0, y0);
-            polishCtx.putImageData(easyPolImg, x0, y0);
-            if (easyWipedRust > 2.2) {
+            cachedMedImg = easyMedImg;
+            dirtyState.pbr = true;
+            dirtyState.bump = true;
+            if (easyTarnishDirty && easyTarnImg && easyPolImg) {
+              tarnishCtx.putImageData(easyTarnImg, x0, y0);
+              polishCtx.putImageData(easyPolImg, x0, y0);
+              cachedTarnishImg = easyTarnImg;
+              cachedPolishImg = easyPolImg;
+            }
+            anyTextureModified = true;
+            if (easyWipedRust > 2.2 && easyWasteWeight > 0) {
+              const easyColors = computeScrapColorFromTotals(
+                easyWasteR,
+                easyWasteG,
+                easyWasteB,
+                easyWasteWeight,
+              );
+              if (tool === 'brush' && Math.random() < 0.72) {
+                simState.particles.spawnDustPuff(
+                  spawnScreenX,
+                  spawnScreenY,
+                  easyColors.color,
+                  easyColors.midRgba,
+                  easyColors.outerRgba,
+                );
+              }
               simState.brushWasteAccum += easyWipedRust * 0.5;
-              const dustBudget = consumeScrapMass(simState.brushWasteAccum, 110, 2);
+              const dustBudget = consumeScrapMass(simState.brushWasteAccum, 110, 3);
               simState.brushWasteAccum = dustBudget.remainder;
               const dirX = dragDist > 0.5 ? dx / dragDist : 0;
               for (let k = 0; k < dustBudget.count; k++) {
-                simState.waste3d.spawnBrushDust(pointer.hitWorldPos, dirX, 134, 72, 34);
+                simState.waste3d.spawnBrushDust(
+                  pointer.hitWorldPos,
+                  dirX,
+                  easyColors.r,
+                  easyColors.g,
+                  easyColors.b,
+                );
               }
             }
           }
         }
       }
 
-      // Sync restoration grid cells strictly within touched atlas rectangle
+      if (anyTextureModified) {
+        mergeAtlasDirtyRects(dirtyState.rects, { x0, y0, x1, y1 });
+      }
+
+      // Reuse already-fetched ImageData where available to avoid redundant canvas readbacks
+      const syncCrust = (cachedCrustImg ?? crustCtx.getImageData(x0, y0, bw, bh)).data;
+      const syncSoft = (cachedSoftenImg ?? softenCtx.getImageData(x0, y0, bw, bh)).data;
+      const syncMed = (cachedMedImg ?? medCtx.getImageData(x0, y0, bw, bh)).data;
+      const syncTarnish = (cachedTarnishImg ?? tarnishCtx.getImageData(x0, y0, bw, bh)).data;
+      const syncPolish =
+        tool === 'cloth' || tool === 'brush'
+          ? (cachedPolishImg ?? polishCtx.getImageData(x0, y0, bw, bh)).data
+          : null;
+
       const cellW = ATLAS_SIZE / ATLAS_GRID_W;
       const cellH = ATLAS_SIZE / ATLAS_GRID_H;
       const minGx = Math.max(0, Math.floor(x0 / cellW));
@@ -1277,68 +1654,91 @@ export function RestorationCanvas({
       const minGy = Math.max(0, Math.floor(y0 / cellH));
       const maxGy = Math.min(ATLAS_GRID_H - 1, Math.ceil(y1 / cellH));
 
-      const syncSil = silCtx.getImageData(x0, y0, bw, bh).data;
-      const syncCrust = crustCtx.getImageData(x0, y0, bw, bh).data;
-      const syncSoft = softenCtx.getImageData(x0, y0, bw, bh).data;
-      const syncMed = medCtx.getImageData(x0, y0, bw, bh).data;
-      const syncTarnish = tarnishCtx.getImageData(x0, y0, bw, bh).data;
-      const syncPolish = polishCtx.getImageData(x0, y0, bw, bh).data;
+      let gridDotsSum = 0;
+      let gridDotsCount = 0;
 
-      const dBoxX0 = Math.max(0, Math.floor(minGx * cellW));
-      const dBoxY0 = Math.max(0, Math.floor(minGy * cellH));
-      const dBoxX1 = Math.min(ATLAS_SIZE, Math.ceil((maxGx + 1) * cellW));
-      const dBoxY1 = Math.min(ATLAS_SIZE, Math.ceil((maxGy + 1) * cellH));
-      const dBoxW = Math.max(1, dBoxX1 - dBoxX0);
-      const dBoxH = Math.max(1, dBoxY1 - dBoxY0);
-      const syncDots = dotsCtx.getImageData(dBoxX0, dBoxY0, dBoxW, dBoxH).data;
+      if (anyTextureModified) {
+        const readDots = tool === 'laser';
+        let dBoxX0 = 0;
+        let dBoxY0 = 0;
+        let dBoxX1 = 0;
+        let dBoxY1 = 0;
+        let dBoxW = 1;
+        let syncDots: Uint8ClampedArray | null = null;
+        if (readDots) {
+          dBoxX0 = Math.max(0, Math.floor(minGx * cellW));
+          dBoxY0 = Math.max(0, Math.floor(minGy * cellH));
+          dBoxX1 = Math.min(ATLAS_SIZE, Math.ceil((maxGx + 1) * cellW));
+          dBoxY1 = Math.min(ATLAS_SIZE, Math.ceil((maxGy + 1) * cellH));
+          dBoxW = Math.max(1, dBoxX1 - dBoxX0);
+          const dBoxH = Math.max(1, dBoxY1 - dBoxY0);
+          syncDots = dotsCtx.getImageData(dBoxX0, dBoxY0, dBoxW, dBoxH).data;
+        }
 
-      for (let gy = minGy; gy <= maxGy; gy++) {
-        const sy = Math.min(ATLAS_SIZE - 1, Math.floor((gy + 0.5) * cellH));
-        if (sy < y0 || sy >= y1) continue;
-        const localY = sy - y0;
-        const rowOffset = gy * ATLAS_GRID_W;
-        const cy0 = Math.max(dBoxY0, Math.floor(gy * cellH));
-        const cy1 = Math.min(dBoxY1, Math.ceil((gy + 1) * cellH));
+        for (let gy = minGy; gy <= maxGy; gy++) {
+          const sy = Math.min(ATLAS_SIZE - 1, Math.floor((gy + 0.5) * cellH));
+          if (sy < y0 || sy >= y1) continue;
+          const localY = sy - y0;
+          const rowOffset = gy * ATLAS_GRID_W;
+          const cy0 = readDots ? Math.max(dBoxY0, Math.floor(gy * cellH)) : 0;
+          const cy1 = readDots ? Math.min(dBoxY1, Math.ceil((gy + 1) * cellH)) : 0;
 
-        for (let gx = minGx; gx <= maxGx; gx++) {
-          const sx = Math.min(ATLAS_SIZE - 1, Math.floor((gx + 0.5) * cellW));
-          if (sx < x0 || sx >= x1) continue;
-          const idx = rowOffset + gx;
-          if (simState.grid.mask[idx] === 0) continue;
+          for (let gx = minGx; gx <= maxGx; gx++) {
+            const sx = Math.min(ATLAS_SIZE - 1, Math.floor((gx + 0.5) * cellW));
+            if (sx < x0 || sx >= x1) continue;
+            const idx = rowOffset + gx;
+            if (simState.grid.mask[idx] === 0) continue;
 
-          let maxDotA = 0;
-          const initDotA = hModel.initialBlackDotsAlpha[idx];
-          if (initDotA > 40) {
-            const cx0 = Math.max(dBoxX0, Math.floor(gx * cellW));
-            const cx1 = Math.min(dBoxX1, Math.ceil((gx + 1) * cellW));
-            for (let py = cy0; py < cy1; py++) {
-              const lyDot = py - dBoxY0;
-              for (let px = cx0; px < cx1; px++) {
-                const a = syncDots[(lyDot * dBoxW + (px - dBoxX0)) * 4 + 3];
-                if (a > maxDotA) maxDotA = a;
+            const initDotA = hModel.initialBlackDotsAlpha[idx];
+            const prevDot = simState.grid.blackDots[idx];
+            let maxDotA = 0;
+            if (syncDots && initDotA > 40) {
+              const cx0 = Math.max(dBoxX0, Math.floor(gx * cellW));
+              const cx1 = Math.min(dBoxX1, Math.ceil((gx + 1) * cellW));
+              for (let py = cy0; py < cy1; py++) {
+                const lyDot = py - dBoxY0;
+                for (let px = cx0; px < cx1; px++) {
+                  const a = syncDots[(lyDot * dBoxW + (px - dBoxX0)) * 4 + 3];
+                  if (a > maxDotA) maxDotA = a;
+                }
               }
             }
-          }
 
-          const pIdx = (localY * bw + (sx - x0)) * 4;
-          syncGridCellFromAlphas(
-            simState.grid,
-            idx,
-            syncCrust[pIdx + 3],
-            hModel.initialCrustAlpha[idx],
-            syncSoft[pIdx + 3],
-            syncMed[pIdx + 3],
-            hModel.initialRustAlpha[idx],
-            syncTarnish[pIdx + 3],
-            hModel.initialTarnishAlpha[idx],
-            syncPolish[pIdx + 3],
-            maxDotA,
-            initDotA,
-          );
+            const pIdx = (localY * bw + (sx - x0)) * 4;
+            syncGridCellFromAlphas(
+              simState.grid,
+              idx,
+              syncCrust[pIdx + 3],
+              hModel.initialCrustAlpha[idx],
+              syncSoft[pIdx + 3],
+              syncMed[pIdx + 3],
+              hModel.initialRustAlpha[idx],
+              syncTarnish[pIdx + 3],
+              hModel.initialTarnishAlpha[idx],
+              syncPolish ? syncPolish[pIdx + 3] : Math.round(simState.grid.polish[idx] * 255),
+              maxDotA,
+              initDotA,
+            );
+            if (!syncDots) {
+              simState.grid.blackDots[idx] = prevDot;
+            }
+            gridDotsSum += simState.grid.blackDots[idx];
+            gridDotsCount++;
+          }
+        }
+      } else {
+        for (let gy = minGy; gy <= maxGy; gy++) {
+          const rowOffset = gy * ATLAS_GRID_W;
+          for (let gx = minGx; gx <= maxGx; gx++) {
+            const idx = rowOffset + gx;
+            if (simState.grid.mask[idx] === 0) continue;
+            gridDotsSum += simState.grid.blackDots[idx];
+            gridDotsCount++;
+          }
         }
       }
 
-      // Sample surface condition under brush for ASMR audio modulation & wrong-tool coaching
+      // Sample surface condition under current tool tip for ASMR audio modulation & wrong-tool coaching
       let metalSamples = 0;
       let heavySamples = 0;
       let rustSum = 0;
@@ -1349,14 +1749,22 @@ export function RestorationCanvas({
       let sampleTarnSum = 0;
       let sampleDotsSum = 0;
       const sampleRSq = radiusPx * radiusPx;
-      for (let py = 0; py < bh; py += 2) {
-        const dyPx = py - ly;
+      const sPy0 = Math.max(0, Math.floor(endLy - radiusPx));
+      const sPy1 = Math.min(bh, Math.ceil(endLy + radiusPx));
+      const sPx0 = Math.max(0, Math.floor(endLx - radiusPx));
+      const sPx1 = Math.min(bw, Math.ceil(endLx + radiusPx));
+
+      for (let py = sPy0; py < sPy1; py += 2) {
+        const dyPx = py - endLy;
         const ayRow = (y0 + py) * ATLAS_SIZE + x0;
-        for (let px = 0; px < bw; px += 2) {
-          const dxPx = px - lx;
+        for (let px = sPx0; px < sPx1; px += 2) {
+          if (activeGroupId !== 0 && partOwnerMask[ayRow + px] !== activeGroupId) {
+            continue;
+          }
+          const dxPx = px - endLx;
           if (dxPx * dxPx + dyPx * dyPx > sampleRSq) continue;
+          if (silAlpha[ayRow + px] < 40) continue;
           const pIdx = (py * bw + px) * 4;
-          if (syncSil[pIdx + 3] < 40) continue;
           metalSamples++;
           const cVal = syncCrust[pIdx + 3] / 255;
           const sVal = syncSoft[pIdx + 3] / 255;
@@ -1371,7 +1779,7 @@ export function RestorationCanvas({
           }
           const corrosionLevel = Math.min(1, cVal + mVal * 0.85 + tVal * 0.65);
           const cleanliness = Math.max(0, 1 - corrosionLevel);
-          const polishBoost = syncPolish[pIdx + 3] / 255;
+          const polishBoost = syncPolish ? syncPolish[pIdx + 3] / 255 : 0;
           rustSum += corrosionLevel;
           shineSum += cleanliness * (0.58 + 0.42 * polishBoost);
         }
@@ -1379,7 +1787,10 @@ export function RestorationCanvas({
 
       let isWrongLayerStrike = false;
       if (heavySamples > 0) {
-        sampleDotsSum = dotsRemoved > 0.05 ? 0.35 : 0;
+        sampleDotsSum = Math.max(
+          dotsRemoved > 0.05 ? 0.35 : 0,
+          gridDotsCount > 0 ? gridDotsSum / gridDotsCount : 0,
+        );
         const layerSample: SurfaceLayerSample = {
           crust: sampleCrustSum / heavySamples,
           softened: sampleSoftSum / heavySamples,
@@ -1389,20 +1800,29 @@ export function RestorationCanvas({
         };
         const wrongEval = evaluateWrongToolFeedback(tool, layerSample);
         isWrongLayerStrike = wrongEval.isWrongTool;
-        const nowMs = performance.now();
         if (
+          objectIdRef.current === 'wrench' &&
           wrongEval.isWrongTool &&
           wrongEval.recommendedTool &&
-          wrongEval.message &&
-          nowMs - simState.lastWrongToastAt > 1250
+          canTriggerLevel1WrongToolRecommendation(simState.level1Teach)
         ) {
-          simState.lastWrongToastAt = nowMs;
-          callbacksRef.current.onWrongToolFeedback({
-            message: wrongEval.message,
-            recommendedTool: wrongEval.recommendedTool,
-            x: spawnScreenX,
-            y: spawnScreenY,
-          });
+          const nowMs = performance.now();
+          if (nowMs - simState.lastWrongToastAt > 400) {
+            simState.lastWrongToastAt = nowMs;
+            const prevReported = simState.level1Teach.reportedCompleted;
+            simState.level1Teach = recordLevel1RecommendedTool(
+              simState.level1Teach,
+              wrongEval.recommendedTool,
+            );
+            const completedTool =
+              !prevReported && simState.level1Teach.reportedCompleted
+                ? simState.level1Teach.activeTool
+                : undefined;
+            callbacksRef.current.onRecommendedTool?.(
+              wrongEval.recommendedTool,
+              completedTool,
+            );
+          }
         }
       }
 
@@ -1431,6 +1851,18 @@ export function RestorationCanvas({
         totalCrustHit > 0 ? Math.min(1, hardCrustHit / totalCrustHit) : 0;
 
       if (
+        metalSamples > 0 ||
+        activityPixels > 0 ||
+        acidApplied > 0.05 ||
+        crustRemoved > 0.05 ||
+        rustRemoved > 0.05 ||
+        tarnishRemoved > 0.05 ||
+        polishAdded > 0.05 ||
+        dotsRemoved > 0.02
+      ) {
+        simState.lastCleanStrokeAt = performance.now();
+      }
+      if (
         activityPixels > 0 ||
         acidApplied > 0.05 ||
         crustRemoved > 0.05 ||
@@ -1441,106 +1873,364 @@ export function RestorationCanvas({
       ) {
         pointer.strokeRemovedProgress = true;
       }
+      return anyTextureModified;
     };
 
-    const raycastHero = (clientX: number, clientY: number) => {
-      const rect = container.getBoundingClientRect();
-      const sx = clientX - rect.left;
-      const sy = clientY - rect.top;
-      pointer.screenX = sx;
-      pointer.screenY = sy;
-
-      mouseNdc.x = (sx / Math.max(1, rect.width)) * 2 - 1;
-      mouseNdc.y = -(sy / Math.max(1, rect.height)) * 2 + 1;
-
+    const raycastHeroAtScreen = (
+      sx: number,
+      sy: number,
+    ): THREE.Intersection | null => {
+      mouseNdc.x = (sx / simState.rectW) * 2 - 1;
+      mouseNdc.y = -(sy / simState.rectH) * 2 + 1;
       raycaster.setFromCamera(mouseNdc, camera);
       const hits = raycaster.intersectObjects(simState.hero.raycastTargets, false);
       return hits.length > 0 ? hits[0] : null;
     };
 
-    const applyHitClean = (hit: THREE.Intersection) => {
-      if (simState.completed || !hit.uv) return;
+    const raycastHero = (clientX: number, clientY: number) => {
+      const sx = clientX - simState.rectLeft;
+      const sy = clientY - simState.rectTop;
+      pointer.screenX = sx;
+      pointer.screenY = sy;
+      return raycastHeroAtScreen(sx, sy);
+    };
 
-      pointer.hitWorldPos.copy(hit.point);
-      if (hit.face) {
-        pointer.hitWorldNormal
-          .copy(hit.face.normal)
-          .transformDirection(hit.object.matrixWorld)
-          .normalize();
+    const _clampWorldPt = new THREE.Vector3();
+    const _clampNdcPt = new THREE.Vector3();
+    const _haloCamDir = new THREE.Vector3();
+    const _haloPlane = new THREE.Plane();
+
+    // Reuse projected collider screen coordinates once per pose instead of projecting per coalesced sample
+    let projectedCacheHero: HeroModelPack | null = null;
+    let projectedCacheYaw = NaN;
+    let projectedCachePitch = NaN;
+    let projectedCacheY = NaN;
+    let projectedCacheW = 0;
+    let projectedCacheH = 0;
+    let projectedCount = 0;
+    let projectedScreenX = new Float32Array(0);
+    let projectedScreenY = new Float32Array(0);
+    let projectedMinX = 0;
+    let projectedMaxX = 0;
+    let projectedMinY = 0;
+    let projectedMaxY = 0;
+
+    const ensureProjectedCollider = () => {
+      const heroModel = simState.hero;
+      const pts = heroModel.colliderPoints;
+      if (
+        projectedCacheHero === heroModel &&
+        projectedCacheYaw === heroModel.group.rotation.y &&
+        projectedCachePitch === heroModel.group.rotation.x &&
+        projectedCacheY === heroModel.group.position.y &&
+        projectedCacheW === simState.cssW &&
+        projectedCacheH === simState.cssH
+      ) {
+        return;
       }
-      pointer.surfaceClearance = measureFootprintClearance(
-        pointer.hitWorldPos,
-        pointer.hitWorldNormal,
-      );
 
-      boardFloorRef.set(hit.point.x, simState.stage.boardTopY, hit.point.z + 0.15);
-      projectWorldToScreen(boardFloorRef, tmpScreen);
-      const boardDropY = Math.max(tmpScreen.y, simState.boardScreenBottomY - 12);
+      projectedCacheHero = heroModel;
+      projectedCacheYaw = heroModel.group.rotation.y;
+      projectedCachePitch = heroModel.group.rotation.x;
+      projectedCacheY = heroModel.group.position.y;
+      projectedCacheW = simState.cssW;
+      projectedCacheH = simState.cssH;
 
-      const pix = uvToCanvasPixel(hit.uv.x, hit.uv.y, ATLAS_SIZE, ATLAS_SIZE);
-      const sameHemisphere =
-        pointer.hasLastAtlas &&
-        Math.abs(pix.y - pointer.lastAtlasY) < 220 &&
-        Math.hypot(pix.x - pointer.lastAtlasX, pix.y - pointer.lastAtlasY) < 260;
+      heroModel.group.updateMatrixWorld();
+      const total = pts.length;
+      if (projectedScreenX.length < total) {
+        projectedScreenX = new Float32Array(total);
+        projectedScreenY = new Float32Array(total);
+      }
 
-      const pts = sameHemisphere
-        ? interpolateStrokePoints(
-            { x: pointer.lastAtlasX, y: pointer.lastAtlasY },
-            pix,
-            12,
+      projectedCount = 0;
+      projectedMinX = Infinity;
+      projectedMaxX = -Infinity;
+      projectedMinY = Infinity;
+      projectedMaxY = -Infinity;
+
+      for (let i = 0; i < total; i++) {
+        const p = pts[i];
+        _clampWorldPt.set(p.x, p.y, p.z).applyMatrix4(heroModel.group.matrixWorld);
+        _clampNdcPt.copy(_clampWorldPt).project(camera);
+        if (_clampNdcPt.z < -1 || _clampNdcPt.z > 1) continue;
+
+        const px = ((_clampNdcPt.x + 1) * 0.5) * simState.cssW;
+        const py = ((-_clampNdcPt.y + 1) * 0.5) * simState.cssH;
+        projectedScreenX[projectedCount] = px;
+        projectedScreenY[projectedCount] = py;
+        projectedCount++;
+        if (px < projectedMinX) projectedMinX = px;
+        if (px > projectedMaxX) projectedMaxX = px;
+        if (py < projectedMinY) projectedMinY = py;
+        if (py > projectedMaxY) projectedMaxY = py;
+      }
+    };
+
+    const raycastHeroWithHalo = (
+      clientX: number,
+      clientY: number,
+      haloRadiusPx: number,
+    ): {
+      hit: THREE.Intersection;
+      isDirect: boolean;
+      sx: number;
+      sy: number;
+      worldToolPos: THREE.Vector3;
+    } | null => {
+      const sx = clientX - simState.rectLeft;
+      const sy = clientY - simState.rectTop;
+
+      const directHit = raycastHeroAtScreen(sx, sy);
+      if (directHit) {
+        return {
+          hit: directHit,
+          isDirect: true,
+          sx,
+          sy,
+          worldToolPos: directHit.point.clone(),
+        };
+      }
+
+      if (haloRadiusPx <= 0.5 || simState.completed) return null;
+
+      ensureProjectedCollider();
+      if (projectedCount === 0) return null;
+
+      const margin = haloRadiusPx + 14;
+      if (
+        sx < projectedMinX - margin ||
+        sx > projectedMaxX + margin ||
+        sy < projectedMinY - margin ||
+        sy > projectedMaxY + margin
+      ) {
+        return null;
+      }
+
+      let nearestIdx = -1;
+      let nearestDistSq = Infinity;
+      for (let i = 0; i < projectedCount; i++) {
+        const dx = projectedScreenX[i] - sx;
+        const dy = projectedScreenY[i] - sy;
+        const dSq = dx * dx + dy * dy;
+        if (dSq < nearestDistSq) {
+          nearestDistSq = dSq;
+          nearestIdx = i;
+        }
+      }
+
+      const nearestScreenPt =
+        nearestIdx >= 0
+          ? { x: projectedScreenX[nearestIdx], y: projectedScreenY[nearestIdx] }
+          : null;
+
+      // Probes are sorted strictly nearest-to-center first -> first intersection is guaranteed closest
+      const probes = buildDottedCircleProbePoints(sx, sy, haloRadiusPx, nearestScreenPt);
+      let bestHit: THREE.Intersection | null = null;
+      for (let i = 0; i < probes.length; i++) {
+        const pr = probes[i];
+        const probeHit = raycastHeroAtScreen(pr.x, pr.y);
+        if (probeHit) {
+          bestHit = probeHit;
+          break;
+        }
+      }
+
+      if (!bestHit) return null;
+
+      mouseNdc.x = (sx / simState.rectW) * 2 - 1;
+      mouseNdc.y = -(sy / simState.rectH) * 2 + 1;
+      raycaster.setFromCamera(mouseNdc, camera);
+      camera.getWorldDirection(_haloCamDir);
+      _haloPlane.setFromNormalAndCoplanarPoint(_haloCamDir, bestHit.point);
+      const worldToolPos = new THREE.Vector3();
+      if (!raycaster.ray.intersectPlane(_haloPlane, worldToolPos)) {
+        worldToolPos.copy(bestHit.point);
+      }
+
+      return {
+        hit: bestHit,
+        isDirect: false,
+        sx,
+        sy,
+        worldToolPos,
+      };
+    };
+
+    const pendingCleanSamples: { clientX: number; clientY: number }[] = [];
+
+    const flushPendingClean = () => {
+      if (pendingCleanSamples.length === 0) return;
+      const rawSamples = pendingCleanSamples.splice(0, pendingCleanSamples.length);
+      const samples = downsampleStrokeSamples(rawSamples, 4);
+
+      const dirtyState = { rects: [] as AtlasRect[], pbr: false, bump: false };
+
+      let segmentPts: Point2D[] = [];
+      let segGroupId = 0;
+      let segLastScreenX = pointer.screenX;
+      let segLastScreenY = pointer.screenY;
+      let lastValidHit = false;
+      let anyStamped = false;
+      let anyTextureModified = false;
+
+      const flushSegment = () => {
+        if (segmentPts.length === 0) return;
+        if (!anyStamped) {
+          pointer.activeRemoval = 0;
+        }
+        const first = segmentPts[0];
+        const last = segmentPts[segmentPts.length - 1];
+        const dx = segmentPts.length > 1 ? last.x - first.x : 1;
+        const dy = segmentPts.length > 1 ? last.y - first.y : 0;
+        if (
+          stampStrokeCapsule(
+            segmentPts,
+            dx,
+            dy,
+            segLastScreenX,
+            segLastScreenY,
+            dirtyState,
           )
-        : [pix];
-
-      const dx = sameHemisphere ? pix.x - pointer.lastAtlasX : 1;
-      const dy = sameHemisphere ? pix.y - pointer.lastAtlasY : 0;
-
-      const dirty = {
-        x0: ATLAS_SIZE,
-        y0: ATLAS_SIZE,
-        x1: 0,
-        y1: 0,
+        ) {
+          anyTextureModified = true;
+        }
+        anyStamped = true;
+        segmentPts = [];
+        segGroupId = 0;
       };
 
-      pointer.activeRemoval = 0;
-      for (const p of pts) {
-        stampToolAtAtlas(
-          p.x,
-          p.y,
-          dx,
-          dy,
-          pointer.screenX,
-          pointer.screenY,
-          boardDropY,
-          dirty,
+      let lastSurfacePoint: THREE.Vector3 | null = null;
+      const haloRadiusPx = getToolHaloRadiusPx(toolRef.current);
+
+      for (const sample of samples) {
+        const haloRes = raycastHeroWithHalo(sample.clientX, sample.clientY, haloRadiusPx);
+        const hitUv = haloRes?.hit.uv;
+
+        if (haloRes && !simState.completed && hitUv) {
+          const hit = haloRes.hit;
+          pointer.screenX = haloRes.sx;
+          pointer.screenY = haloRes.sy;
+          pointer.directHoveringHero = true;
+          pointer.hoveringHero = true;
+          pointer.stuckOnHero = false;
+          pointer.hitWorldPos.copy(haloRes.worldToolPos);
+          lastSurfacePoint = hit.point;
+          if (hit.face) {
+            pointer.hitWorldNormal
+              .copy(hit.face.normal)
+              .transformDirection(hit.object.matrixWorld)
+              .normalize();
+          }
+          lastValidHit = true;
+          segLastScreenX = pointer.screenX;
+          segLastScreenY = pointer.screenY;
+
+          const pix = uvToCanvasPixel(hitUv.x, hitUv.y, ATLAS_SIZE, ATLAS_SIZE);
+          const ownerMask = simState.hero.partOwnerMask;
+          const hitGroupId = resolveStrokePartGroupId(ownerMask, ATLAS_SIZE, [pix]);
+          if (segmentPts.length > 0) {
+            const prev = segmentPts[segmentPts.length - 1];
+            const sameSeg = shouldContinueAtlasStrokeSegment(
+              prev,
+              pix,
+              segGroupId,
+              hitGroupId,
+              ATLAS_SIZE,
+              ownerMask,
+            );
+            if (sameSeg) {
+              segmentPts.push(pix);
+              if (segGroupId === 0 && hitGroupId !== 0) segGroupId = hitGroupId;
+            } else {
+              flushSegment();
+              segmentPts = [pix];
+              segGroupId = hitGroupId;
+            }
+          } else {
+            const canJoinLast =
+              pointer.hasLastAtlas &&
+              shouldContinueAtlasStrokeSegment(
+                { x: pointer.lastAtlasX, y: pointer.lastAtlasY },
+                pix,
+                pointer.lastAtlasGroupId,
+                hitGroupId,
+                ATLAS_SIZE,
+                ownerMask,
+              );
+            segmentPts = canJoinLast
+              ? [{ x: pointer.lastAtlasX, y: pointer.lastAtlasY }, pix]
+              : [pix];
+            segGroupId = hitGroupId || (canJoinLast ? pointer.lastAtlasGroupId : 0);
+          }
+
+          pointer.hasLastAtlas = true;
+          pointer.lastAtlasX = pix.x;
+          pointer.lastAtlasY = pix.y;
+          pointer.lastAtlasGroupId = hitGroupId;
+        } else {
+          // Cursor moved off-item or across an open gap: stop stamping immediately so unselected surfaces stay untouched
+          flushSegment();
+          pointer.screenX = sample.clientX - simState.rectLeft;
+          pointer.screenY = sample.clientY - simState.rectTop;
+          pointer.directHoveringHero = false;
+          pointer.hoveringHero = false;
+          pointer.stuckOnHero = pointer.hadCleanContact;
+          pointer.hasLastAtlas = false;
+          pointer.lastAtlasGroupId = 0;
+          pointer.surfaceContact = 0;
+          pointer.activeRemoval = 0;
+          simState.particles.releaseActivePeel(simState.boardScreenBottomY);
+          simState.needsGlRender = true;
+        }
+      }
+
+      flushSegment();
+
+      if (lastValidHit && lastSurfacePoint) {
+        pointer.surfaceClearance = measureFootprintClearance(
+          lastSurfacePoint,
+          pointer.hitWorldNormal,
         );
       }
 
-      pointer.hasLastAtlas = true;
-      pointer.lastAtlasX = pix.x;
-      pointer.lastAtlasY = pix.y;
-
-      if (dirty.x1 > dirty.x0 && dirty.y1 > dirty.y0) {
-        simState.hero.updateDirtyRect(
-          dirty.x0,
-          dirty.y0,
-          dirty.x1 - dirty.x0,
-          dirty.y1 - dirty.y0,
-        );
+      if (dirtyState.rects.length > 0) {
+        const uploadOpts = {
+          skipPbr: !dirtyState.pbr,
+          skipBump: !dirtyState.bump,
+          skipPolish: toolRef.current !== 'cloth',
+        };
+        for (let i = 0; i < dirtyState.rects.length; i++) {
+          const r = dirtyState.rects[i];
+          simState.hero.updateDirtyRect(
+            r.x0,
+            r.y0,
+            r.x1 - r.x0,
+            r.y1 - r.y0,
+            uploadOpts,
+          );
+        }
         simState.needsGlRender = true;
       }
 
-      const progress = computeRestorationProgress(simState.grid);
-      if (
-        progress.percent !== simState.lastReportedPercent ||
-        Math.abs(progress.rawPercent - simState.lastReportedRawPercent) >= 0.4 ||
-        progress.isComplete
-      ) {
-        simState.lastReportedPercent = progress.percent;
-        simState.lastReportedRawPercent = progress.rawPercent;
-        callbacksRef.current.onProgressChange(progress);
-      }
-      if (progress.isComplete && !simState.completed) {
-        triggerObjectCompletion();
+      if (anyStamped && anyTextureModified) {
+        const progress = computeRestorationProgress(
+          simState.grid,
+          getRelicDifficultyConfig(objectIdRef.current),
+        );
+        simState.latestProgress = progress;
+        if (
+          progress.percent !== simState.lastReportedPercent ||
+          Math.abs(progress.rawPercent - simState.lastReportedRawPercent) >= 0.4 ||
+          progress.isComplete
+        ) {
+          simState.lastReportedPercent = progress.percent;
+          simState.lastReportedRawPercent = progress.rawPercent;
+          callbacksRef.current.onProgressChange(progress);
+        }
+        if (progress.isComplete && !simState.completed) {
+          triggerObjectCompletion();
+        }
       }
     };
 
@@ -1552,21 +2242,25 @@ export function RestorationCanvas({
       finalizeGridToComplete(simState.grid);
 
       const h = simState.hero;
-      for (const c of [
-        h.heavyCrustCanvas,
-        h.mediumRustCanvas,
-        h.tarnishCanvas,
-        h.blackDotsCanvas,
-        h.softenMaskCanvas,
-        h.wetGlowCanvas,
+      for (const ctx of [
+        h.crustCtx,
+        h.medCtx,
+        h.tarnishCtx,
+        h.dotsCtx,
+        h.softenCtx,
+        h.wetCtx,
       ]) {
-        c.getContext('2d')!.clearRect(0, 0, ATLAS_SIZE, ATLAS_SIZE);
+        ctx.clearRect(0, 0, ATLAS_SIZE, ATLAS_SIZE);
       }
-      const pCtx = h.polishMaskCanvas.getContext('2d')!;
-      pCtx.fillStyle = '#FFFFFF';
-      pCtx.fillRect(0, 0, ATLAS_SIZE, ATLAS_SIZE);
+      h.polishCtx.fillStyle = '#FFFFFF';
+      h.polishCtx.fillRect(0, 0, ATLAS_SIZE, ATLAS_SIZE);
       h.composeAll();
       simState.hasWetGlow = false;
+      simState.wetHoldRemaining = 0;
+      simState.wetFadeAccum = 0;
+      simState.wetFadeSteps = 0;
+      simState.wetBounds.frontRect = null;
+      simState.wetBounds.backRect = null;
       simState.dropPhysics = null;
       pointer.stuckOnHero = false;
       pointer.hadCleanContact = false;
@@ -1580,7 +2274,10 @@ export function RestorationCanvas({
       audio.silenceLoop();
       audio.playCompletionChime();
       callbacksRef.current.onProgressChange(
-        computeRestorationProgress(simState.grid),
+        computeRestorationProgress(
+          simState.grid,
+          getRelicDifficultyConfig(objectIdRef.current),
+        ),
       );
       simState.needsGlRender = true;
     };
@@ -1594,13 +2291,17 @@ export function RestorationCanvas({
     const handlePointerDown = (e: PointerEvent) => {
       if (phaseRef.current !== 'playing') return;
       audio.ensureInitialized();
+      syncCachedRect();
 
+      pendingCleanSamples.length = 0;
+      pointer.hoverDirty = false;
       pointer.clientX = e.clientX;
       pointer.clientY = e.clientY;
       pointer.prevClientX = e.clientX;
       pointer.prevClientY = e.clientY;
       pointer.inside = true;
       pointer.hasLastAtlas = false;
+      pointer.lastAtlasGroupId = 0;
       pointer.countedStroke = false;
 
       try {
@@ -1609,16 +2310,25 @@ export function RestorationCanvas({
         // ignore if unsupported
       }
 
-      const hit = raycastHero(e.clientX, e.clientY);
-      if (hit && !simState.completed) {
+      const haloHit = raycastHeroWithHalo(
+        e.clientX,
+        e.clientY,
+        getToolHaloRadiusPx(toolRef.current),
+      );
+      if (haloHit && !simState.completed) {
         pointer.mode = 'clean';
         pointer.hoveringHero = true;
+        pointer.directHoveringHero = true;
         pointer.hadCleanContact = true;
         pointer.strokeRemovedProgress = false;
         pointer.stuckOnHero = false;
+        const downNow = performance.now();
+        simState.lastCleanStrokeAt = downNow;
+        simState.lastCleanTickAt = downNow;
         simState.dropPhysics = null;
         simState.dropFromRelease = false;
-        applyHitClean(hit);
+        pendingCleanSamples.push({ clientX: e.clientX, clientY: e.clientY });
+        flushPendingClean();
         if (!pointer.countedStroke) {
           pointer.countedStroke = true;
           callbacksRef.current.onStrokeIncrement();
@@ -1626,6 +2336,7 @@ export function RestorationCanvas({
       } else {
         pointer.mode = 'rotate';
         pointer.hoveringHero = false;
+        pointer.directHoveringHero = false;
         pointer.hadCleanContact = false;
         pointer.strokeRemovedProgress = false;
         pointer.stuckOnHero = false;
@@ -1635,73 +2346,51 @@ export function RestorationCanvas({
       simState.needsGlRender = true;
     };
 
-    const handlePointerMove = (e: PointerEvent) => {
-      pointer.prevClientX = pointer.clientX;
-      pointer.prevClientY = pointer.clientY;
-      pointer.clientX = e.clientX;
-      pointer.clientY = e.clientY;
-      pointer.inside = true;
+    const resolveHoverState = (moveDist: number) => {
+      pointer.screenX = pointer.clientX - simState.rectLeft;
+      pointer.screenY = pointer.clientY - simState.rectTop;
 
       if (phaseRef.current !== 'playing') {
-        const hit = raycastHero(e.clientX, e.clientY);
+        const hit = raycastHero(pointer.clientX, pointer.clientY);
         pointer.hoveringHero = Boolean(hit);
         return;
       }
 
-      if (pointer.mode === 'rotate') {
-        const dx = e.clientX - pointer.prevClientX;
-        const dy = e.clientY - pointer.prevClientY;
-        applyOutsideDragDelta(simState.turn, dx, dy);
-        simState.needsGlRender = true;
-        return;
-      }
-
       const wasHovering = pointer.hoveringHero;
-      const hit = raycastHero(e.clientX, e.clientY);
-      pointer.hoveringHero = Boolean(hit);
+      const haloHit = raycastHeroWithHalo(
+        pointer.clientX,
+        pointer.clientY,
+        getToolHaloRadiusPx(toolRef.current),
+      );
+      pointer.hoveringHero = Boolean(haloHit);
+      pointer.directHoveringHero = Boolean(haloHit);
 
-      if (pointer.mode === 'clean') {
-        if (hit) {
-          pointer.stuckOnHero = false;
-          applyHitClean(hit);
-        } else {
-          // Hold active: keep tool visible and static right at last touched position!
-          pointer.stuckOnHero = pointer.hadCleanContact;
-          pointer.hasLastAtlas = false;
-          pointer.surfaceContact = 0;
-          pointer.activeRemoval = 0;
-          simState.particles.releaseActivePeel(simState.boardScreenBottomY);
-          simState.needsGlRender = true;
-        }
-      } else if (hit) {
+      if (haloHit) {
         if (simState.dropPhysics && simState.dropPhysics.active) {
           if (!simState.dropFromRelease) {
             simState.dropPhysics = null;
           } else {
-            simState.dropMoveDist += Math.hypot(
-              e.clientX - pointer.prevClientX,
-              e.clientY - pointer.prevClientY,
-            );
+            simState.dropMoveDist += moveDist;
             if (simState.dropAge > 0.28 && simState.dropMoveDist > 12) {
               simState.dropPhysics = null;
               simState.dropFromRelease = false;
             }
           }
         }
-        pointer.hitWorldPos.copy(hit.point);
-        if (hit.face) {
+        pointer.hitWorldPos.copy(haloHit.worldToolPos);
+        if (haloHit.hit.face) {
           pointer.hitWorldNormal
-            .copy(hit.face.normal)
-            .transformDirection(hit.object.matrixWorld)
+            .copy(haloHit.hit.face.normal)
+            .transformDirection(haloHit.hit.object.matrixWorld)
             .normalize();
         }
         pointer.surfaceClearance = measureFootprintClearance(
-          pointer.hitWorldPos,
+          haloHit.hit.point,
           pointer.hitWorldNormal,
         );
         simState.needsGlRender = true;
       } else if (wasHovering && !simState.completed) {
-        // Cursor left the item while not clicking: tool smoothly drops to table below
+        // Dotted circular halo completely left the item: tool smoothly drops to table below
         simState.dropPhysics = createToolDropPhysics(
           simState.toolRig.root.position,
           simState.toolRig.root.rotation,
@@ -1717,11 +2406,106 @@ export function RestorationCanvas({
       }
     };
 
+    let hoverAccumDist = 0;
+    const handlePointerMove = (e: PointerEvent) => {
+      const moveDx = e.clientX - pointer.clientX;
+      const moveDy = e.clientY - pointer.clientY;
+      pointer.clientX = e.clientX;
+      pointer.clientY = e.clientY;
+      pointer.inside = true;
+
+      if (pointer.mode === 'rotate' && phaseRef.current === 'playing') {
+        applyOutsideDragDelta(simState.turn, moveDx, moveDy);
+        simState.needsGlRender = true;
+        return;
+      }
+
+      if (pointer.mode === 'clean' && phaseRef.current === 'playing') {
+        // Buffer coalesced high-Hz drag points and stamp once per rendered frame as a continuous capsule
+        const coalesced =
+          typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : null;
+        const events = coalesced && coalesced.length > 0 ? coalesced : [e];
+        for (let i = 0; i < events.length; i++) {
+          const ev = events[i];
+          const isLast = i === events.length - 1;
+          const prevQueued = pendingCleanSamples[pendingCleanSamples.length - 1];
+          if (
+            !prevQueued ||
+            Math.hypot(ev.clientX - prevQueued.clientX, ev.clientY - prevQueued.clientY) >=
+              (isLast ? 0.5 : 3.0)
+          ) {
+            pendingCleanSamples.push({ clientX: ev.clientX, clientY: ev.clientY });
+          }
+        }
+        return;
+      }
+
+      // Defer hover raycasting until animation tick() so high-Hz pointermove never floods raycasts
+      pointer.screenX = e.clientX - simState.rectLeft;
+      pointer.screenY = e.clientY - simState.rectTop;
+      hoverAccumDist += Math.hypot(moveDx, moveDy);
+      pointer.hoverDirty = true;
+    };
+
     const handlePointerUp = (e: PointerEvent) => {
       if (pointer.mode !== 'idle') {
         const wasCleaning = pointer.mode === 'clean';
-        const hitNow = wasCleaning ? raycastHero(e.clientX, e.clientY) : null;
-        const touchingNow = Boolean(hitNow);
+        if (wasCleaning && phaseRef.current === 'playing') {
+          const prevQueued = pendingCleanSamples[pendingCleanSamples.length - 1];
+          if (
+            !prevQueued ||
+            Math.hypot(e.clientX - prevQueued.clientX, e.clientY - prevQueued.clientY) >= 1
+          ) {
+            pendingCleanSamples.push({ clientX: e.clientX, clientY: e.clientY });
+          }
+          flushPendingClean();
+          const upNow = performance.now();
+          if (
+            !simState.completed &&
+            objectIdRef.current === 'wrench' &&
+            !pointer.stuckOnHero &&
+            simState.lastCleanStrokeAt > 0 &&
+            upNow - simState.lastCleanStrokeAt < 1200 &&
+            simState.lastCleanTickAt > 0
+          ) {
+            const tailMs = Math.min(Math.max(0, upNow - simState.lastCleanTickAt), 1500);
+            simState.lastCleanTickAt = upNow;
+            const liveProgress =
+              simState.latestProgress ??
+              computeRestorationProgress(
+                simState.grid,
+                getRelicDifficultyConfig(objectIdRef.current),
+              );
+            const stepped = stepLevel1ToolCleaning(
+              simState.level1Teach,
+              tailMs,
+              true,
+              liveProgress,
+            );
+            simState.level1Teach = stepped.state;
+            if (stepped.triggeredRecommendation || stepped.completedTool) {
+              const recTool =
+                stepped.triggeredRecommendation ??
+                simState.level1Teach.activeRecommendedTool;
+              if (recTool) {
+                simState.lastWrongToastAt = upNow;
+                callbacksRef.current.onRecommendedTool?.(
+                  recTool,
+                  stepped.completedTool ?? undefined,
+                );
+              }
+            }
+          }
+        }
+
+        const haloNow = wasCleaning
+          ? raycastHeroWithHalo(
+              e.clientX,
+              e.clientY,
+              getToolHaloRadiusPx(toolRef.current),
+            )
+          : null;
+        const touchingNow = Boolean(haloNow);
 
         if (
           wasCleaning &&
@@ -1747,10 +2531,12 @@ export function RestorationCanvas({
 
         pointer.mode = 'idle';
         pointer.hoveringHero = touchingNow;
+        pointer.directHoveringHero = touchingNow;
         pointer.stuckOnHero = false;
         pointer.hadCleanContact = false;
         pointer.strokeRemovedProgress = false;
         pointer.hasLastAtlas = false;
+        pointer.lastAtlasGroupId = 0;
         pointer.surfaceContact = 0;
         pointer.activeRemoval = 0;
         simState.particles.releaseActivePeel(simState.boardScreenBottomY);
@@ -1767,15 +2553,16 @@ export function RestorationCanvas({
     };
 
     const handlePointerLeave = () => {
+      pointer.hoverDirty = false;
+      if (pointer.mode === 'clean') {
+        // Pointer capture keeps pointermove streaming while mouse button stays pressed off-item
+        return;
+      }
       const wasHovering = pointer.hoveringHero;
       pointer.inside = false;
       pointer.hoveringHero = false;
-      if (pointer.mode === 'clean' && pointer.hadCleanContact) {
-        // Still holding mouse click outside window/canvas: keep tool stuck statically at last contact!
-        pointer.stuckOnHero = true;
-        pointer.surfaceContact = 0;
-        pointer.activeRemoval = 0;
-      } else if (pointer.mode === 'idle') {
+      pointer.directHoveringHero = false;
+      if (pointer.mode === 'idle') {
         pointer.surfaceContact = 0;
         pointer.activeRemoval = 0;
         if (wasHovering && !simState.completed) {
@@ -1815,6 +2602,8 @@ export function RestorationCanvas({
     };
 
     const clearInputs = () => {
+      pendingCleanSamples.length = 0;
+      pointer.hoverDirty = false;
       keys.left = false;
       keys.right = false;
       pointer.mode = 'idle';
@@ -1822,6 +2611,7 @@ export function RestorationCanvas({
       pointer.hadCleanContact = false;
       pointer.strokeRemovedProgress = false;
       pointer.hasLastAtlas = false;
+      pointer.lastAtlasGroupId = 0;
       pointer.surfaceContact = 0;
       pointer.activeRemoval = 0;
       simState.particles.releaseActivePeel(simState.boardScreenBottomY);
@@ -1880,6 +2670,20 @@ export function RestorationCanvas({
       }
     };
 
+    // Scratch vectors & collision memoization cache for tick()
+    const _liftPos = new THREE.Vector3();
+    const _curPos = new THREE.Vector3();
+    let lastColHero: HeroModelPack | null = null;
+    let lastColCenterY = NaN;
+    let lastColTiltX = NaN;
+    let lastColYaw = NaN;
+    let lastColPitch = NaN;
+    let lastColScale = NaN;
+    let lastColRollZ = NaN;
+    let lastColBoardMinX = NaN;
+    let lastColPlatterR: number | undefined = NaN;
+    let lastColPlatterY: number | undefined = NaN;
+
     const tick = () => {
       if (disposed) return;
 
@@ -1890,6 +2694,60 @@ export function RestorationCanvas({
 
       const curPhase = phaseRef.current;
 
+      // 0. Flush buffered high-Hz cleaning samples OR deferred hover raycast once per frame
+      if (curPhase === 'playing' && pointer.mode === 'clean' && pendingCleanSamples.length > 0) {
+        flushPendingClean();
+      } else if (pointer.mode === 'idle' && pointer.inside && pointer.hoverDirty) {
+        pointer.hoverDirty = false;
+        resolveHoverState(hoverAccumDist);
+        hoverAccumDist = 0;
+      }
+
+      // 0b. Level 1 active cleaning timer: unlock next tool fade only after 3s of cleaning with the tool
+      const isActivelyCleaning =
+        curPhase === 'playing' &&
+        !simState.completed &&
+        objectIdRef.current === 'wrench' &&
+        pointer.mode === 'clean' &&
+        !pointer.stuckOnHero &&
+        simState.lastCleanStrokeAt > 0 &&
+        now - simState.lastCleanStrokeAt < 1200;
+
+      if (isActivelyCleaning) {
+        const cleanDeltaMs =
+          simState.lastCleanTickAt > 0
+            ? Math.min(Math.max(1, now - simState.lastCleanTickAt), 1500)
+            : Math.min(Math.max(rawDt, 0.001), 1.5) * 1000;
+        simState.lastCleanTickAt = now;
+        const liveProgress =
+          simState.latestProgress ??
+          computeRestorationProgress(
+            simState.grid,
+            getRelicDifficultyConfig(objectIdRef.current),
+          );
+        const stepped = stepLevel1ToolCleaning(
+          simState.level1Teach,
+          cleanDeltaMs,
+          true,
+          liveProgress,
+        );
+        simState.level1Teach = stepped.state;
+        if (stepped.triggeredRecommendation || stepped.completedTool) {
+          const recTool =
+            stepped.triggeredRecommendation ??
+            simState.level1Teach.activeRecommendedTool;
+          if (recTool) {
+            simState.lastWrongToastAt = now;
+            callbacksRef.current.onRecommendedTool?.(
+              recTool,
+              stepped.completedTool ?? undefined,
+            );
+          }
+        }
+      } else {
+        simState.lastCleanTickAt = now;
+      }
+
       // 1. Update 3D Arrow & outside-drag turning physics
       const turnDir: -1 | 0 | 1 =
         keys.left && !keys.right ? -1 : keys.right && !keys.left ? 1 : 0;
@@ -1898,30 +2756,120 @@ export function RestorationCanvas({
           ? stepTurnControl(simState.turn, turnDir, dt)
           : false;
 
+      const tableCollider = getTableColliderBounds(simState.stage);
+      const pitchLiftY =
+        curPhase === 'playing' && !simState.completed
+          ? computeTurnPitchLift(objectIdRef.current, simState.turn.pitch)
+          : 0;
+      const effectiveCenterY =
+        simState.hero.baseCenterY + simState.heroCenterYOffset + pitchLiftY;
       if (curPhase === 'title') {
+        lastColHero = null;
         // Gentle idle showcase sway around angled 3D view on title screen
         const titleYaw = 0.18 + Math.sin(now * 0.0007) * 0.22;
+        const col = resolveHeroTableCollision(
+          simState.hero.colliderPoints,
+          0,
+          effectiveCenterY,
+          0.16,
+          simState.heroBaseTiltX,
+          titleYaw,
+          0,
+          tableCollider,
+          simState.heroScale,
+          simState.heroRollZ,
+        );
+        simState.hero.group.position.set(0, effectiveCenterY + col.liftY, 0.16);
         simState.hero.group.rotation.y = titleYaw;
-        simState.hero.group.rotation.x = simState.hero.baseTiltX;
+        simState.hero.group.rotation.x = simState.heroBaseTiltX + col.safePitch;
+        simState.hero.group.rotation.z = simState.heroRollZ;
         simState.stage.setStandYaw(titleYaw);
+        simState.stage.setFulcrumPose(
+          objectIdRef.current,
+          simState.hero.group.position,
+          simState.heroScale,
+          simState.hero.group.rotation.x,
+          titleYaw,
+          simState.heroRollZ,
+        );
         simState.needsGlRender = true;
       } else if (!simState.completed) {
-        simState.hero.group.rotation.y = simState.turn.yaw;
-        simState.hero.group.rotation.x =
-          simState.hero.baseTiltX + simState.turn.pitch;
-        simState.stage.setStandYaw(simState.turn.yaw);
-        const sideNow: 1 | 2 = Math.cos(simState.turn.yaw) >= 0 ? 1 : 2;
-        if (sideNow !== simState.lastReportedSide) {
-          simState.lastReportedSide = sideNow;
-          callbacksRef.current.onActiveSideChange(sideNow);
+        const poseChanged =
+          lastColHero !== simState.hero ||
+          lastColCenterY !== effectiveCenterY ||
+          lastColTiltX !== simState.heroBaseTiltX ||
+          lastColYaw !== simState.turn.yaw ||
+          lastColPitch !== simState.turn.pitch ||
+          lastColScale !== simState.heroScale ||
+          lastColRollZ !== simState.heroRollZ ||
+          lastColBoardMinX !== tableCollider.boardMinX ||
+          lastColPlatterR !== tableCollider.platterRadius ||
+          lastColPlatterY !== tableCollider.platterTopY;
+
+        if (poseChanged || turnMoved) {
+          const col = resolveHeroTableCollision(
+            simState.hero.colliderPoints,
+            0,
+            effectiveCenterY,
+            0.16,
+            simState.heroBaseTiltX,
+            simState.turn.yaw,
+            simState.turn.pitch,
+            tableCollider,
+            simState.heroScale,
+            simState.heroRollZ,
+          );
+          if (col.colliding) {
+            simState.turn.pitch = col.safePitch;
+            if (
+              (simState.turn.targetPitch > 0 && col.safePitch < simState.turn.targetPitch) ||
+              (simState.turn.targetPitch < 0 && col.safePitch > simState.turn.targetPitch) ||
+              col.safePitch === 0
+            ) {
+              simState.turn.targetPitch = col.safePitch;
+            }
+          }
+          simState.hero.group.position.set(0, effectiveCenterY + col.liftY, 0.16);
+          simState.hero.group.rotation.y = simState.turn.yaw;
+          simState.hero.group.rotation.x =
+            simState.heroBaseTiltX + simState.turn.pitch;
+          simState.hero.group.rotation.z = simState.heroRollZ;
+          simState.stage.setStandYaw(simState.turn.yaw);
+          simState.stage.setFulcrumPose(
+            objectIdRef.current,
+            simState.hero.group.position,
+            simState.heroScale,
+            simState.hero.group.rotation.x,
+            simState.turn.yaw,
+            simState.heroRollZ,
+          );
+
+          lastColHero = simState.hero;
+          lastColCenterY = effectiveCenterY;
+          lastColTiltX = simState.heroBaseTiltX;
+          lastColYaw = simState.turn.yaw;
+          lastColPitch = simState.turn.pitch;
+          lastColScale = simState.heroScale;
+          lastColRollZ = simState.heroRollZ;
+          lastColBoardMinX = tableCollider.boardMinX;
+          lastColPlatterR = tableCollider.platterRadius;
+          lastColPlatterY = tableCollider.platterTopY;
+
+          const sideNow: 1 | 2 = Math.cos(simState.turn.yaw) >= 0 ? 1 : 2;
+          if (sideNow !== simState.lastReportedSide) {
+            simState.lastReportedSide = sideNow;
+            callbacksRef.current.onActiveSideChange(sideNow);
+          }
+          simState.needsGlRender = true;
         }
-        if (turnMoved) simState.needsGlRender = true;
       }
 
       // Update cursor affordance cleanly on DOM without touching React state
       if (curPhase === 'playing' && !simState.completed) {
         if (pointer.mode === 'rotate') {
           overlay.style.cursor = 'grabbing';
+        } else if (pointer.mode === 'clean') {
+          overlay.style.cursor = pointer.directHoveringHero ? 'none' : 'crosshair';
         } else if (pointer.hoveringHero) {
           overlay.style.cursor = 'none';
         } else {
@@ -1931,45 +2879,92 @@ export function RestorationCanvas({
         overlay.style.cursor = 'default';
       }
 
-      // 2. Update 3D wastages, luminous overlay particles & lemon wetness fade
+      // 2. Update 3D wastages, luminous overlay particles & targeted lemon wetness fade
       if (curPhase !== 'paused') {
-        simState.waste3d.update(dt, (wx, wy, wz) => {
+        const wasteMoved = simState.waste3d.update(dt, (wx, wy, wz) => {
           boardFloorRef.set(wx, wy, wz);
           projectWorldToScreen(boardFloorRef, tmpScreen);
           simState.particles.spawnPolishSparkle(tmpScreen.x, tmpScreen.y);
         });
+        if (wasteMoved) {
+          simState.needsGlRender = true;
+        }
         simState.particles.update(dt, simState.cssW, simState.cssH);
 
         if (simState.hasWetGlow) {
-          simState.wetFadeAccum += dt;
-          if (simState.wetFadeAccum > 0.18) {
-            simState.wetFadeAccum = 0;
-            simState.wetFadeSteps += 1;
-            const wCtx = simState.hero.wetGlowCanvas.getContext('2d')!;
-            if (simState.wetFadeSteps >= 20) {
-              wCtx.clearRect(0, 0, ATLAS_SIZE, ATLAS_SIZE);
-              simState.hasWetGlow = false;
-              simState.wetFadeSteps = 0;
-            } else {
-              wCtx.save();
-              wCtx.globalCompositeOperation = 'destination-out';
-              wCtx.fillStyle = 'rgba(0,0,0,0.08)';
-              wCtx.fillRect(0, 0, ATLAS_SIZE, ATLAS_SIZE);
-              wCtx.restore();
+          if (simState.wetHoldRemaining > 0) {
+            simState.wetHoldRemaining = Math.max(0, simState.wetHoldRemaining - dt);
+          } else {
+            simState.wetFadeAccum += dt;
+            if (simState.wetFadeAccum >= WET_FADE_INTERVAL_SEC) {
+              simState.wetFadeAccum = 0;
+              simState.wetFadeSteps += 1;
+              const wCtx = simState.hero.wetCtx;
+              const fRect = simState.wetBounds.frontRect;
+              const bRect = simState.wetBounds.backRect;
+              if (simState.wetFadeSteps >= WET_FADE_MAX_STEPS) {
+                if (fRect) {
+                  wCtx.clearRect(fRect.x0, fRect.y0, fRect.x1 - fRect.x0, fRect.y1 - fRect.y0);
+                  simState.hero.updateWetGlowRect(fRect.x0, fRect.y0, fRect.x1 - fRect.x0, fRect.y1 - fRect.y0);
+                }
+                if (bRect) {
+                  wCtx.clearRect(bRect.x0, bRect.y0, bRect.x1 - bRect.x0, bRect.y1 - bRect.y0);
+                  simState.hero.updateWetGlowRect(bRect.x0, bRect.y0, bRect.x1 - bRect.x0, bRect.y1 - bRect.y0);
+                }
+                simState.wetBounds.frontRect = null;
+                simState.wetBounds.backRect = null;
+                simState.hasWetGlow = false;
+                simState.wetFadeSteps = 0;
+              } else if (fRect || bRect) {
+                wCtx.save();
+                wCtx.globalCompositeOperation = 'destination-out';
+                wCtx.fillStyle = 'rgba(0,0,0,0.042)';
+                if (fRect) {
+                  wCtx.fillRect(fRect.x0, fRect.y0, fRect.x1 - fRect.x0, fRect.y1 - fRect.y0);
+                }
+                if (bRect) {
+                  wCtx.fillRect(bRect.x0, bRect.y0, bRect.x1 - bRect.x0, bRect.y1 - bRect.y0);
+                }
+                wCtx.restore();
+                if (fRect) {
+                  simState.hero.updateWetGlowRect(fRect.x0, fRect.y0, fRect.x1 - fRect.x0, fRect.y1 - fRect.y0);
+                }
+                if (bRect) {
+                  simState.hero.updateWetGlowRect(bRect.x0, bRect.y0, bRect.x1 - bRect.x0, bRect.y1 - bRect.y0);
+                }
+              }
+              simState.needsGlRender = true;
             }
-            simState.hero.updateDirtyRect(0, 0, ATLAS_SIZE, ATLAS_SIZE);
-            simState.needsGlRender = true;
           }
         }
       }
 
       if (curPhase !== 'paused' && simState.dropPhysics && simState.dropPhysics.active) {
+        const dp = simState.dropPhysics;
+        const prevX = dp.x;
+        const prevY = dp.y;
+        const prevZ = dp.z;
+        const prevRx = dp.rx;
+        const prevRy = dp.ry;
+        const prevRz = dp.rz;
+        const prevOp = dp.opacity;
         simState.dropAge += dt;
-        const dropRes = stepToolDropPhysics(simState.dropPhysics, dt);
+        const dropRes = stepToolDropPhysics(dp, dt);
         if (dropRes.justBounced) {
           audio.playMicroAccent('tableTap');
         }
-        simState.needsGlRender = true;
+        if (
+          !dropRes.stillVisible ||
+          dp.x !== prevX ||
+          dp.y !== prevY ||
+          dp.z !== prevZ ||
+          dp.rx !== prevRx ||
+          dp.ry !== prevRy ||
+          dp.rz !== prevRz ||
+          dp.opacity !== prevOp
+        ) {
+          simState.needsGlRender = true;
+        }
         if (!dropRes.stillVisible) {
           simState.dropPhysics = null;
         }
@@ -2041,7 +3036,7 @@ export function RestorationCanvas({
         !simState.completed &&
         !dropActive &&
         pointer.mode !== 'rotate' &&
-        (pointer.stuckOnHero || (pointer.inside && pointer.hoveringHero));
+        (pointer.mode === 'clean' || (pointer.inside && pointer.hoveringHero));
 
       // Invariant: whenever playing and tool is NOT touching/stuck on item, rest it on the wooden board below
       if (
@@ -2058,9 +3053,10 @@ export function RestorationCanvas({
         simState.dropFromRelease = false;
         simState.dropAge = 0;
         simState.dropMoveDist = 0;
+        simState.needsGlRender = true;
       }
 
-      simState.toolRig.updateVisual({
+      const toolMoved = simState.toolRig.updateVisual({
         tool: toolRef.current,
         visible: showSurfaceTool3D,
         stuck: pointer.stuckOnHero,
@@ -2076,7 +3072,11 @@ export function RestorationCanvas({
         tiltAngle: pointer.tiltAngle,
         shakeX: pointer.shakeX,
         shakeY: pointer.shakeY,
+        dtSec: dt,
       });
+      if (toolMoved) {
+        simState.needsGlRender = true;
+      }
 
       // 4. 100%-complete 3D celebratory gleam -> lift -> rotate -> shrink -> fly into top pile!
       if (simState.completed && !simState.gleamDone && curPhase === 'playing') {
@@ -2100,20 +3100,19 @@ export function RestorationCanvas({
           gleamPulse * 0.16,
         );
 
-        const startPos = new THREE.Vector3(0, simState.hero.baseCenterY, 0.16);
-        const liftPos = new THREE.Vector3(
-          0,
-          simState.hero.baseCenterY + 0.68 * sLift,
-          0.16 + 0.34 * sLift,
-        );
+        const heroBaseY =
+          simState.hero.baseCenterY +
+          simState.heroCenterYOffset +
+          computeTurnPitchLift(objectIdRef.current, simState.turn.pitch) * (1 - sFly);
+        _liftPos.set(0, heroBaseY + 0.68 * sLift, 0.16 + 0.34 * sLift);
         const targetPos = simState.stage.trayTargetWorldPos;
         const arcLift = Math.sin(sFly * Math.PI) * 0.72;
 
-        const curPos = liftPos.clone().lerp(targetPos, sFly);
-        curPos.y += arcLift;
-        simState.hero.group.position.copy(curPos);
+        _curPos.copy(_liftPos).lerp(targetPos, sFly);
+        _curPos.y += arcLift;
+        simState.hero.group.position.copy(_curPos);
 
-        const liftScale = 1 + 0.06 * sLift;
+        const liftScale = simState.heroScale * (1 + 0.06 * sLift);
         const targetScale = 0.19;
         const sc = liftScale + (targetScale - liftScale) * sFly;
         simState.hero.group.scale.setScalar(sc);
@@ -2121,14 +3120,15 @@ export function RestorationCanvas({
         simState.hero.group.rotation.y =
           simState.turn.yaw + sLift * 0.85 + sFly * Math.PI * 2.2;
         simState.hero.group.rotation.x =
-          simState.hero.baseTiltX + simState.turn.pitch * (1 - sFly) - 0.4 * sFly;
-        simState.hero.group.rotation.z = sFly * 0.42;
+          simState.heroBaseTiltX + simState.turn.pitch * (1 - sFly) - 0.4 * sFly;
+        simState.hero.group.rotation.z =
+          simState.heroRollZ * (1 - sFly) + sFly * 0.42;
 
         const shT = Math.max(0, Math.min(1, (t - 0.25) / 0.45));
         simState.stage.contactShadowMat.opacity = 0.78 * Math.pow(1 - shT, 2);
 
         if (t > 0.22 && t < 2.35 && Math.random() < 0.36) {
-          projectWorldToScreen(curPos, tmpScreen);
+          projectWorldToScreen(_curPos, tmpScreen);
           const spread = 130 * Math.max(0.28, sc);
           simState.particles.spawnPolishSparkle(
             tmpScreen.x + (Math.random() - 0.5) * 2 * spread,
@@ -2144,38 +3144,42 @@ export function RestorationCanvas({
         }
       }
 
-      // 5. Render Three.js WebGL scene
-      renderer.render(scene, camera);
-      simState.needsGlRender = false;
-
-      // 6. Render transparent 2D particle, peel-ribbon & party-evaporation overlay
-      const dpr = isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 1.5);
-      overlayCtx.save();
-      overlayCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      overlayCtx.clearRect(0, 0, simState.cssW, simState.cssH);
-
-      simState.particles.renderSettledAndFalling(overlayCtx);
-      simState.particles.renderActiveEffects(overlayCtx);
-      simState.particles.renderAmbientDust(overlayCtx);
-
-      // Subtle tool contact halo on the 3D surface hit spot (only when actively touching/hovering hero)
-      if (showSurfaceTool3D && !pointer.stuckOnHero && pointer.hoveringHero) {
-        const spec = TOOLS.find((t) => t.id === toolRef.current);
-        const haloR = (spec?.radiusPx ?? 28) * 0.72;
-        overlayCtx.save();
-        overlayCtx.strokeStyle =
-          toolRef.current === 'laser'
-            ? 'rgba(255, 130, 82, 0.58)'
-            : 'rgba(255, 248, 232, 0.32)';
-        overlayCtx.lineWidth = 1.3;
-        overlayCtx.setLineDash([4, 4]);
-        overlayCtx.beginPath();
-        overlayCtx.arc(pointer.screenX, pointer.screenY, haloR, 0, Math.PI * 2);
-        overlayCtx.stroke();
-        overlayCtx.restore();
+      // 5. Render Three.js WebGL scene conditionally when dirty or animating
+      if (simState.needsGlRender) {
+        renderer.render(scene, camera);
+        simState.needsGlRender = false;
       }
 
-      overlayCtx.restore();
+      // 6. Render transparent 2D particle, peel-ribbon & party-evaporation overlay
+      if (curPhase !== 'paused' || !simState.overlayPausedDrawn) {
+        simState.overlayPausedDrawn = curPhase === 'paused';
+        const dpr = isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 1.5);
+        overlayCtx.save();
+        overlayCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        overlayCtx.clearRect(0, 0, simState.cssW, simState.cssH);
+
+        simState.particles.renderSettledAndFalling(overlayCtx);
+        simState.particles.renderActiveEffects(overlayCtx);
+        simState.particles.renderAmbientDust(overlayCtx);
+
+        // Subtle tool contact halo on the 3D surface hit spot (only when actively touching/hovering hero)
+        if (showSurfaceTool3D && !pointer.stuckOnHero && pointer.hoveringHero) {
+          const haloR = getToolHaloRadiusPx(toolRef.current);
+          overlayCtx.save();
+          overlayCtx.strokeStyle =
+            toolRef.current === 'laser'
+              ? 'rgba(255, 130, 82, 0.58)'
+              : 'rgba(255, 248, 232, 0.32)';
+          overlayCtx.lineWidth = 1.3;
+          overlayCtx.setLineDash([4, 4]);
+          overlayCtx.beginPath();
+          overlayCtx.arc(pointer.screenX, pointer.screenY, haloR, 0, Math.PI * 2);
+          overlayCtx.stroke();
+          overlayCtx.restore();
+        }
+
+        overlayCtx.restore();
+      }
 
       afterDraw(tick);
     };

@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { createCanvas } from './objectTextures';
 import {
   computeOutwardSafeAxis,
+  getToolVisualScale,
   type ToolDropPhysicsState,
 } from './restorationLogic';
 import type { ToolId } from './types';
@@ -23,7 +24,8 @@ export interface ToolRig3D {
     tiltAngle: number;
     shakeX: number;
     shakeY: number;
-  }) => void;
+    dtSec?: number;
+  }) => boolean;
   dispose: () => void;
 }
 
@@ -33,6 +35,7 @@ const _toCam = new THREE.Vector3();
 const _alignQuat = new THREE.Quaternion();
 const _tiltQuat = new THREE.Quaternion();
 const _tiltEuler = new THREE.Euler();
+const _targetPos = new THREE.Vector3();
 
 function createLemonFaceTexture(): THREE.CanvasTexture {
   const size = 128;
@@ -387,6 +390,7 @@ export function buildThreeToolRig(enableShadows: boolean): ToolRig3D {
   };
 
   for (const id of Object.keys(groups) as ToolId[]) {
+    groups[id].scale.setScalar(getToolVisualScale(id));
     groups[id].visible = false;
     root.add(groups[id]);
   }
@@ -399,6 +403,55 @@ export function buildThreeToolRig(enableShadows: boolean): ToolRig3D {
     for (const mat of toolMaterials) {
       mat.opacity = clamped;
     }
+  };
+
+  let hasSmoothedSurface = false;
+  const smoothedPos = new THREE.Vector3();
+  const smoothedAxis = new THREE.Vector3(0, 0, 1);
+  let smoothedClearance = 0;
+
+  let prevShouldShow = false;
+  let prevTool: ToolId | null = null;
+  let prevOpacity = 1;
+  let prevLaserVisible = false;
+  let prevPosX = NaN;
+  let prevPosY = NaN;
+  let prevPosZ = NaN;
+  let prevQx = NaN;
+  let prevQy = NaN;
+  let prevQz = NaN;
+  let prevQw = NaN;
+
+  const commitChangeCheck = (shouldShow: boolean, tool: ToolId): boolean => {
+    const q = root.quaternion;
+    const p = root.position;
+    const laserVis = laserBeam.visible;
+    const changed =
+      shouldShow !== prevShouldShow ||
+      (shouldShow && tool !== prevTool) ||
+      laserVis ||
+      laserVis !== prevLaserVisible ||
+      Math.abs(lastOpacity - prevOpacity) > 1e-4 ||
+      (shouldShow &&
+        (Math.abs(p.x - prevPosX) > 1e-5 ||
+          Math.abs(p.y - prevPosY) > 1e-5 ||
+          Math.abs(p.z - prevPosZ) > 1e-5 ||
+          Math.abs(q.x - prevQx) > 1e-5 ||
+          Math.abs(q.y - prevQy) > 1e-5 ||
+          Math.abs(q.z - prevQz) > 1e-5 ||
+          Math.abs(q.w - prevQw) > 1e-5));
+    prevShouldShow = shouldShow;
+    prevTool = tool;
+    prevOpacity = lastOpacity;
+    prevLaserVisible = laserVis;
+    prevPosX = p.x;
+    prevPosY = p.y;
+    prevPosZ = p.z;
+    prevQx = q.x;
+    prevQy = q.y;
+    prevQz = q.z;
+    prevQw = q.w;
+    return changed;
   };
 
   return {
@@ -418,6 +471,7 @@ export function buildThreeToolRig(enableShadows: boolean): ToolRig3D {
       tiltAngle,
       shakeX,
       shakeY,
+      dtSec = 0.016,
     }) => {
       const showDropped = Boolean(dropState && dropState.active);
       const shouldShow = visible || showDropped;
@@ -427,18 +481,20 @@ export function buildThreeToolRig(enableShadows: boolean): ToolRig3D {
       }
 
       if (!shouldShow) {
+        hasSmoothedSurface = false;
         laserBeam.visible = false;
         setOpacity(1);
-        return;
+        return commitChangeCheck(false, tool);
       }
 
       if (showDropped && dropState && !visible) {
         // Released tool falling/resting naturally on the wooden table below
+        hasSmoothedSurface = false;
         laserBeam.visible = false;
         setOpacity(dropState.opacity);
         root.position.set(dropState.x, dropState.y, dropState.z);
         root.rotation.set(dropState.rx, dropState.ry, dropState.rz);
-        return;
+        return commitChangeCheck(true, tool);
       }
 
       setOpacity(1);
@@ -448,20 +504,45 @@ export function buildThreeToolRig(enableShadows: boolean): ToolRig3D {
       const safeAxis = computeOutwardSafeAxis(worldNormal, _toCam);
       _outAxis.set(safeAxis.x, safeAxis.y, safeAxis.z);
 
-      const baseHoverOffset = (1 - pressAmount) * 0.16 + 0.028;
-      const totalOutOffset = baseHoverOffset + Math.max(0, surfaceClearance);
+      const safeDt = Math.max(0.001, Math.min(0.1, dtSec));
+      const targetClearance = Math.max(0, surfaceClearance);
 
-      root.position
-        .copy(worldHitPos)
-        .addScaledVector(_outAxis, totalOutOffset);
-
-      if (!stuck) {
-        root.position.x += shakeX * 0.008;
-        root.position.y += shakeY * 0.008;
+      let justPickedUp = false;
+      if (!hasSmoothedSurface) {
+        smoothedAxis.copy(_outAxis);
+        smoothedClearance = targetClearance;
+        hasSmoothedSurface = true;
+        justPickedUp = true;
+      } else if (!stuck) {
+        const axisAlpha = 1 - Math.exp(-18 * safeDt);
+        smoothedAxis.lerp(_outAxis, axisAlpha).normalize();
+        smoothedClearance += (targetClearance - smoothedClearance) * axisAlpha;
       }
 
-      // Align local +Y to outward safe axis, then apply subtle ergonomic drag tilt
-      _alignQuat.setFromUnitVectors(_upAxis, _outAxis);
+      const toolScale = getToolVisualScale(tool);
+      const baseHoverOffset = ((1 - pressAmount) * 0.16 + 0.028) * toolScale;
+      const totalOutOffset = baseHoverOffset + smoothedClearance;
+
+      _targetPos
+        .copy(worldHitPos)
+        .addScaledVector(smoothedAxis, totalOutOffset);
+
+      if (!stuck) {
+        _targetPos.x += shakeX * 0.006;
+        _targetPos.y += shakeY * 0.006;
+      }
+
+      if (justPickedUp || smoothedPos.distanceToSquared(_targetPos) > 2.5 || !visible) {
+        smoothedPos.copy(_targetPos);
+      } else if (!stuck) {
+        const posAlpha = 1 - Math.exp(-40 * safeDt);
+        smoothedPos.lerp(_targetPos, posAlpha);
+      }
+
+      root.position.copy(smoothedPos);
+
+      // Align local +Y to smoothed outward safe axis, then apply subtle ergonomic drag tilt
+      _alignQuat.setFromUnitVectors(_upAxis, smoothedAxis);
       const effTilt = stuck ? 0 : tiltAngle;
       _tiltEuler.set(0, effTilt * 0.45, -effTilt * 0.35);
       _tiltQuat.setFromEuler(_tiltEuler);
@@ -476,9 +557,19 @@ export function buildThreeToolRig(enableShadows: boolean): ToolRig3D {
       } else {
         laserBeam.visible = false;
       }
+      return commitChangeCheck(true, tool);
     },
     dispose: () => {
-      for (const d of disposables) d.dispose();
+      for (const d of disposables) {
+        d.dispose();
+        if ('isTexture' in d) {
+          const img = (d as THREE.Texture).image as HTMLCanvasElement | undefined;
+          if (img && typeof img.width === 'number' && 'getContext' in img) {
+            img.width = 0;
+            img.height = 0;
+          }
+        }
+      }
     },
   };
 }

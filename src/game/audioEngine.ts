@@ -20,12 +20,162 @@ export interface SurfaceAudioState {
   activeRemoval: number;
 }
 
+export interface ToolAudioProfile {
+  rustFilterType: BiquadFilterType;
+  rustFreq: number;
+  rustQ: number;
+  rustGain: number;
+  shineFilterType: BiquadFilterType;
+  shineFreq: number;
+  shineQ: number;
+  shineGain: number;
+  modFreq: number;
+  modDepth: number;
+  toneOsc1Type: OscillatorType;
+  toneOsc2Type: OscillatorType;
+  toneOsc1Freq: number;
+  toneOsc2Freq: number;
+  toneFilterType: BiquadFilterType;
+  toneFilterFreq: number;
+  toneFilterQ: number;
+  toneGain: number;
+}
+
+/**
+ * Computes consistent, original synthesis parameters for each tool based strictly
+ * on tool identity, pointer speed, and contact—never changing timbre for shiny or metallic surfaces.
+ */
+export function computeToolAudioProfile(
+  state: Pick<SurfaceAudioState, 'tool' | 'isDown' | 'speedPxPerSec' | 'surfaceContact'>,
+): ToolAudioProfile | null {
+  const { tool, isDown, speedPxPerSec, surfaceContact } = state;
+  if (!isDown || surfaceContact <= 0.02) {
+    return null;
+  }
+
+  const normSpeed = Math.min(1, speedPxPerSec / 680);
+  const moving = Math.min(1, speedPxPerSec / 45);
+  const contact = Math.max(0.25, Math.min(1, surfaceContact));
+
+  if (tool === 'lemon') {
+    return {
+      rustFilterType: 'highpass',
+      rustFreq: 2700 + normSpeed * 1000,
+      rustQ: 0.85,
+      rustGain: contact * (0.055 + normSpeed * 0.065),
+      shineFilterType: 'bandpass',
+      shineFreq: 680 + normSpeed * 400,
+      shineQ: 1.1,
+      shineGain: contact * (0.025 + moving * normSpeed * 0.04),
+      modFreq: 28,
+      modDepth: 0,
+      toneOsc1Type: 'sine',
+      toneOsc2Type: 'sine',
+      toneOsc1Freq: 220,
+      toneOsc2Freq: 440,
+      toneFilterType: 'bandpass',
+      toneFilterFreq: 680,
+      toneFilterQ: 2.0,
+      toneGain: 0,
+    };
+  }
+
+  if (tool === 'razor') {
+    return {
+      rustFilterType: 'bandpass',
+      rustFreq: 1850 + normSpeed * 900,
+      rustQ: 1.8,
+      rustGain: contact * moving * (0.075 + normSpeed * 0.125),
+      shineFilterType: 'bandpass',
+      shineFreq: 420 + normSpeed * 300,
+      shineQ: 2.2,
+      shineGain: contact * moving * (0.055 + normSpeed * 0.08),
+      modFreq: 28,
+      modDepth: 0,
+      toneOsc1Type: 'triangle',
+      toneOsc2Type: 'sine',
+      toneOsc1Freq: 215,
+      toneOsc2Freq: 430,
+      toneFilterType: 'bandpass',
+      toneFilterFreq: 420,
+      toneFilterQ: 2.5,
+      toneGain: 0,
+    };
+  }
+
+  if (tool === 'brush') {
+    return {
+      rustFilterType: 'bandpass',
+      rustFreq: 1950 + normSpeed * 1350,
+      rustQ: 1.6,
+      rustGain: contact * moving * (0.07 + normSpeed * 0.125),
+      shineFilterType: 'bandpass',
+      shineFreq: 1250 + normSpeed * 900,
+      shineQ: 2.0,
+      shineGain: contact * moving * (0.045 + normSpeed * 0.07),
+      modFreq: 28,
+      modDepth: 0,
+      toneOsc1Type: 'triangle',
+      toneOsc2Type: 'sine',
+      toneOsc1Freq: 320,
+      toneOsc2Freq: 640,
+      toneFilterType: 'bandpass',
+      toneFilterFreq: 680,
+      toneFilterQ: 2.5,
+      toneGain: 0,
+    };
+  }
+
+  if (tool === 'cloth') {
+    return {
+      rustFilterType: 'lowpass',
+      rustFreq: 680 + normSpeed * 480,
+      rustQ: 0.7,
+      rustGain: contact * moving * (0.045 + normSpeed * 0.075),
+      shineFilterType: 'bandpass',
+      shineFreq: 1050 + normSpeed * 750,
+      shineQ: 1.3,
+      shineGain: contact * moving * (0.04 + normSpeed * 0.065),
+      modFreq: 28,
+      modDepth: 0,
+      toneOsc1Type: 'sine',
+      toneOsc2Type: 'sine',
+      toneOsc1Freq: 320,
+      toneOsc2Freq: 640,
+      toneFilterType: 'bandpass',
+      toneFilterFreq: 680,
+      toneFilterQ: 2.5,
+      toneGain: 0,
+    };
+  }
+
+  // tool === 'laser'
+  return {
+    rustFilterType: 'bandpass',
+    rustFreq: 2750 + normSpeed * 900,
+    rustQ: 2.8,
+    rustGain: contact * 0.065,
+    shineFilterType: 'bandpass',
+    shineFreq: 440 + normSpeed * 240,
+    shineQ: 2.8,
+    shineGain: contact * (0.045 + normSpeed * 0.035),
+    modFreq: 34,
+    modDepth: 85,
+    toneOsc1Type: 'sine',
+    toneOsc2Type: 'triangle',
+    toneOsc1Freq: 165 + normSpeed * 40,
+    toneOsc2Freq: 330 + normSpeed * 80,
+    toneFilterType: 'lowpass',
+    toneFilterFreq: 520,
+    toneFilterQ: 1.4,
+    toneGain: contact * 0.055,
+  };
+}
+
 /**
  * Procedural ASMR Sound Engine built on the Web Audio API.
- * Uses 3 parallel synthesis layers (Rust Grit, Clean/Shiny Surface Body, and
- * Metallic Harmonic Resonance + Bristle/Laser Modulation) so every tool sounds
- * crisp and abrasive on heavy rust, then morphs smoothly into bold, metallic
- * clean-steel foley as the surface turns bright and shiny.
+ * Each tool maintains its own distinct, consistent tactile signature
+ * driven by tool choice, motion speed, and surface contact.
  */
 export class AsmrAudioEngine {
   private ctx: AudioContext | null = null;
@@ -35,23 +185,23 @@ export class AsmrAudioEngine {
   private pinkBuffer: AudioBuffer | null = null;
   private gritBuffer: AudioBuffer | null = null;
 
-  // Bus 1: Rust / Grit / High-frequency abrasive layer
+  // Bus 1: Primary tool foley / grit / fizz / cloth texture
   private rustSource: AudioBufferSourceNode | null = null;
   private rustFilter: BiquadFilterNode | null = null;
   private rustGain: GainNode | null = null;
 
-  // Bus 2: Bold Clean / Shiny surface friction body layer
+  // Bus 2: Secondary tool friction body layer
   private shineSource: AudioBufferSourceNode | null = null;
   private shineFilter: BiquadFilterNode | null = null;
   private shineGain: GainNode | null = null;
 
-  // Bus 3: Metallic resonance / brush-tine shimmer / laser hum oscillators
+  // Bus 3: Laser optical beam oscillator hum
   private toneOsc1: OscillatorNode | null = null;
   private toneOsc2: OscillatorNode | null = null;
   private toneFilter: BiquadFilterNode | null = null;
   private toneGain: GainNode | null = null;
 
-  // Sub-LFO for rhythmic wire-brush bristle shimmer & laser pulse
+  // Sub-LFO for laser beam pulse modulation
   private modOsc: OscillatorNode | null = null;
   private modDepthGain: GainNode | null = null;
 
@@ -107,7 +257,7 @@ export class AsmrAudioEngine {
       masterGain.connect(ctx.destination);
       this.masterGain = masterGain;
 
-      // 1. 3-second seamless warm pink-noise buffer (body, cloth, clean steel friction)
+      // 1. 3-second seamless warm pink-noise buffer
       const len = ctx.sampleRate * 3;
       const pinkBuf = ctx.createBuffer(1, len, ctx.sampleRate);
       const pinkData = pinkBuf.getChannelData(0);
@@ -131,20 +281,19 @@ export class AsmrAudioEngine {
       }
       this.pinkBuffer = pinkBuf;
 
-      // 2. 3-second seamless crisp micro-grit noise buffer (rust crunch, wire bristle zing)
+      // 2. 3-second seamless crisp micro-grit noise buffer
       const gritBuf = ctx.createBuffer(1, len, ctx.sampleRate);
       const gritData = gritBuf.getChannelData(0);
       let prev = 0;
       for (let i = 0; i < len; i++) {
         const w = Math.random() * 2 - 1;
-        // Slight high-pass tilt + occasional grain spike for tactile crunch
         const spike = Math.random() < 0.035 ? (Math.random() - 0.5) * 0.95 : 0;
         gritData[i] = Math.max(-1, Math.min(1, (w - prev * 0.45) * 0.48 + spike));
         prev = w;
       }
       this.gritBuffer = gritBuf;
 
-      // Bus 1: Rust / Grit source
+      // Bus 1: Primary abrasive / citrus / cloth texture source
       const rustSrc = ctx.createBufferSource();
       rustSrc.buffer = gritBuf;
       rustSrc.loop = true;
@@ -159,7 +308,7 @@ export class AsmrAudioEngine {
       rustGain.connect(compressor);
       rustSrc.start();
 
-      // Bus 2: Bold Clean / Shiny surface friction body
+      // Bus 2: Secondary body friction layer
       const shineSrc = ctx.createBufferSource();
       shineSrc.buffer = pinkBuf;
       shineSrc.loop = true;
@@ -174,7 +323,7 @@ export class AsmrAudioEngine {
       shineGain.connect(compressor);
       shineSrc.start();
 
-      // Bus 3: Harmonic metallic resonance (scraper glide, wire-brush steel shimmer, laser hum)
+      // Bus 3: Laser hum oscillators
       const osc1 = ctx.createOscillator();
       osc1.type = 'triangle';
       osc1.frequency.value = 320;
@@ -197,7 +346,7 @@ export class AsmrAudioEngine {
       osc1.start();
       osc2.start();
 
-      // Modulation LFO for wire-brush bristle flutter & laser pulse
+      // Modulation LFO for laser pulse
       const modOsc = ctx.createOscillator();
       modOsc.type = 'sine';
       modOsc.frequency.value = 28;
@@ -225,8 +374,8 @@ export class AsmrAudioEngine {
   }
 
   /**
-   * Modulates all 3 foley synthesis buses continuously from tool type, speed,
-   * metal surface contact, and rusted vs clean/shiny surface state.
+   * Keeps each tool's sound effect consistent and original based strictly on tool choice,
+   * drag speed, and surface contact—unchanged between rusted and shiny/metallic patches.
    */
   public updateToolTexture(state: SurfaceAudioState): void {
     if (
@@ -251,18 +400,8 @@ export class AsmrAudioEngine {
     }
 
     const now = this.ctx.currentTime;
-    const {
-      tool,
-      isDown,
-      speedPxPerSec,
-      surfaceContact,
-      rustRatio,
-      shineRatio,
-      resistanceRatio,
-      activeRemoval,
-    } = state;
-
-    if (!isDown || surfaceContact <= 0.02) {
+    const profile = computeToolAudioProfile(state);
+    if (!profile) {
       this.rustGain.gain.setTargetAtTime(0, now, 0.045);
       this.shineGain.gain.setTargetAtTime(0, now, 0.045);
       this.toneGain.gain.setTargetAtTime(0, now, 0.045);
@@ -270,144 +409,27 @@ export class AsmrAudioEngine {
       return;
     }
 
-    const normSpeed = Math.min(1, speedPxPerSec / 680);
-    const moving = Math.min(1, speedPxPerSec / 45); // smoothly activates even on gentle drags
-    const contact = Math.max(0.25, Math.min(1, surfaceContact));
+    this.rustFilter.type = profile.rustFilterType;
+    this.rustFilter.frequency.setTargetAtTime(profile.rustFreq, now, 0.03);
+    this.rustFilter.Q.setTargetAtTime(profile.rustQ, now, 0.04);
+    this.rustGain.gain.setTargetAtTime(profile.rustGain, now, 0.03);
 
-    // Blend weights: rustWeight dominates on corroded areas, shineWeight dominates on clean/whitish steel
-    const rW = Math.min(1, rustRatio * 1.15);
-    const sW = Math.min(1, shineRatio * 1.18 + (1 - rW) * 0.45);
+    this.shineFilter.type = profile.shineFilterType;
+    this.shineFilter.frequency.setTargetAtTime(profile.shineFreq, now, 0.035);
+    this.shineFilter.Q.setTargetAtTime(profile.shineQ, now, 0.04);
+    this.shineGain.gain.setTargetAtTime(profile.shineGain, now, 0.03);
 
-    if (tool === 'lemon') {
-      // Rusted: crisp effervescent citrus fizz (high-pitch)
-      this.rustFilter.type = 'highpass';
-      this.rustFilter.frequency.setTargetAtTime(2600 + normSpeed * 1100, now, 0.04);
-      this.rustFilter.Q.setTargetAtTime(0.8, now, 0.05);
-      const rGain = contact * (0.045 + normSpeed * 0.06 + activeRemoval * 0.04) * (0.25 + rW * 0.85);
-      this.rustGain.gain.setTargetAtTime(rGain, now, 0.04);
+    this.modOsc.frequency.setTargetAtTime(profile.modFreq, now, 0.04);
+    this.modDepthGain.gain.setTargetAtTime(profile.modDepth, now, 0.04);
 
-      // Shiny surface: smooth warm wet liquid glide
-      this.shineFilter.type = 'bandpass';
-      this.shineFilter.frequency.setTargetAtTime(680 + normSpeed * 420, now, 0.05);
-      this.shineFilter.Q.setTargetAtTime(1.1, now, 0.05);
-      const sGain = contact * (0.03 + moving * normSpeed * 0.055) * sW;
-      this.shineGain.gain.setTargetAtTime(sGain, now, 0.04);
-
-      this.toneGain.gain.setTargetAtTime(0, now, 0.05);
-      this.modDepthGain.gain.setTargetAtTime(0, now, 0.05);
-    } else if (tool === 'razor') {
-      // Rusted: high-pitch dry shear & flaky crunch
-      this.rustFilter.type = 'bandpass';
-      const rustBase = resistanceRatio > 0.35 ? 1550 : 2250;
-      this.rustFilter.frequency.setTargetAtTime(rustBase + normSpeed * 950, now, 0.03);
-      this.rustFilter.Q.setTargetAtTime(resistanceRatio > 0.35 ? 2.3 : 1.5, now, 0.04);
-      const rGain = contact * moving * (0.06 + normSpeed * 0.13 + activeRemoval * 0.05) * rW;
-      this.rustGain.gain.setTargetAtTime(rGain, now, 0.025);
-
-      // Shiny surface: BOLD, grounded, weighty steel-blade-on-steel scrape!
-      this.shineFilter.type = 'bandpass';
-      this.shineFilter.frequency.setTargetAtTime(340 + normSpeed * 320, now, 0.025);
-      this.shineFilter.Q.setTargetAtTime(2.6, now, 0.04);
-      const sGain = contact * moving * (0.11 + normSpeed * 0.16) * (0.2 + sW * 0.95);
-      this.shineGain.gain.setTargetAtTime(sGain, now, 0.025);
-
-      // Bold metallic blade resonance harmonic
-      this.toneOsc1.type = 'triangle';
-      this.toneOsc2.type = 'sine';
-      this.toneOsc1.frequency.setTargetAtTime(215 + normSpeed * 105, now, 0.03);
-      this.toneOsc2.frequency.setTargetAtTime(430 + normSpeed * 210, now, 0.03);
-      this.toneFilter.type = 'bandpass';
-      this.toneFilter.frequency.setTargetAtTime(420 + normSpeed * 260, now, 0.03);
-      this.toneFilter.Q.setTargetAtTime(3.2, now, 0.04);
-      const tGain = contact * moving * (0.048 + normSpeed * 0.055) * sW;
-      this.toneGain.gain.setTargetAtTime(tGain, now, 0.03);
-      this.modDepthGain.gain.setTargetAtTime(0, now, 0.04);
-    } else if (tool === 'brush') {
-      // Rusted: high-pitch dry orange dust scrub
-      this.rustFilter.type = 'bandpass';
-      this.rustFilter.frequency.setTargetAtTime(1750 + normSpeed * 1450, now, 0.03);
-      this.rustFilter.Q.setTargetAtTime(1.5, now, 0.04);
-      const rGain = contact * moving * (0.055 + normSpeed * 0.12) * rW;
-      this.rustGain.gain.setTargetAtTime(rGain, now, 0.03);
-
-      // Shiny surface: unmistakable metallic wire-bristles-on-bare-steel shimmer & rapid bristle scrub!
-      this.shineFilter.type = 'bandpass';
-      this.shineFilter.frequency.setTargetAtTime(2450 + normSpeed * 1550, now, 0.03);
-      this.shineFilter.Q.setTargetAtTime(3.6, now, 0.04);
-      const sGain = contact * moving * (0.095 + normSpeed * 0.145) * (0.25 + sW * 0.9);
-      this.shineGain.gain.setTargetAtTime(sGain, now, 0.025);
-
-      // Rapid wire-tine bristle chatter modulation (28-44Hz) + bright brushed-steel ring
-      this.modOsc.frequency.setTargetAtTime(26 + normSpeed * 18, now, 0.04);
-      this.modDepthGain.gain.setTargetAtTime(moving * 340 * sW, now, 0.04);
-
-      this.toneOsc1.type = 'sawtooth';
-      this.toneOsc2.type = 'triangle';
-      this.toneOsc1.frequency.setTargetAtTime(760 + normSpeed * 380, now, 0.03);
-      this.toneOsc2.frequency.setTargetAtTime(1520 + normSpeed * 760, now, 0.03);
-      this.toneFilter.type = 'bandpass';
-      this.toneFilter.frequency.setTargetAtTime(2200 + normSpeed * 1200, now, 0.03);
-      this.toneFilter.Q.setTargetAtTime(4.5, now, 0.04);
-      const tGain = contact * moving * (0.032 + normSpeed * 0.042) * sW;
-      this.toneGain.gain.setTargetAtTime(tGain, now, 0.03);
-    } else if (tool === 'cloth') {
-      // Tarnished: soft velvety lowpass cloth wipe
-      this.rustFilter.type = 'lowpass';
-      this.rustFilter.frequency.setTargetAtTime(640 + normSpeed * 520, now, 0.04);
-      this.rustFilter.Q.setTargetAtTime(0.7, now, 0.05);
-      const rGain = contact * moving * (0.04 + normSpeed * 0.075) * (0.35 + rW * 0.65);
-      this.rustGain.gain.setTargetAtTime(rGain, now, 0.035);
-
-      // Shiny surface: clean, airy buffing sheen + subtle squeaky-clean glass/chrome whisper
-      this.shineFilter.type = 'bandpass';
-      this.shineFilter.frequency.setTargetAtTime(1050 + normSpeed * 820, now, 0.035);
-      this.shineFilter.Q.setTargetAtTime(1.6, now, 0.04);
-      const sGain = contact * moving * (0.055 + normSpeed * 0.09) * sW;
-      this.shineGain.gain.setTargetAtTime(sGain, now, 0.035);
-
-      // Gentle squeaky-clean buffing sheen harmonic when moving briskly on polished steel
-      this.toneOsc1.type = 'sine';
-      this.toneOsc2.type = 'sine';
-      this.toneOsc1.frequency.setTargetAtTime(1320 + normSpeed * 520, now, 0.04);
-      this.toneOsc2.frequency.setTargetAtTime(1980 + normSpeed * 680, now, 0.04);
-      this.toneFilter.type = 'bandpass';
-      this.toneFilter.frequency.setTargetAtTime(1600 + normSpeed * 600, now, 0.04);
-      this.toneFilter.Q.setTargetAtTime(5.0, now, 0.05);
-      const tGain = contact * (normSpeed > 0.12 ? (normSpeed - 0.12) * 0.035 : 0) * sW;
-      this.toneGain.gain.setTargetAtTime(tGain, now, 0.04);
-      this.modDepthGain.gain.setTargetAtTime(0, now, 0.04);
-    } else if (tool === 'laser') {
-      // Active ablation on black dots / specks: crisp high-frequency sizzle
-      const hasDotsOrGrit = activeRemoval > 0.05 || rW > 0.25;
-      this.rustFilter.type = 'bandpass';
-      this.rustFilter.frequency.setTargetAtTime(
-        hasDotsOrGrit ? 3100 + normSpeed * 1100 : 1950,
-        now,
-        0.025,
-      );
-      this.rustFilter.Q.setTargetAtTime(hasDotsOrGrit ? 3.2 : 1.8, now, 0.04);
-      const rGain = contact * (hasDotsOrGrit ? 0.075 + activeRemoval * 0.08 : 0.022);
-      this.rustGain.gain.setTargetAtTime(rGain, now, 0.025);
-
-      // Shiny surface: sleek warm fiber-laser optical beam hum & pulse!
-      this.shineFilter.type = 'bandpass';
-      this.shineFilter.frequency.setTargetAtTime(420 + normSpeed * 280, now, 0.04);
-      this.shineFilter.Q.setTargetAtTime(2.8, now, 0.04);
-      const sGain = contact * (0.045 + normSpeed * 0.04) * (0.35 + sW * 0.65);
-      this.shineGain.gain.setTargetAtTime(sGain, now, 0.03);
-
-      this.modOsc.frequency.setTargetAtTime(34, now, 0.04);
-      this.modDepthGain.gain.setTargetAtTime(95, now, 0.04);
-
-      this.toneOsc1.type = 'sine';
-      this.toneOsc2.type = 'triangle';
-      this.toneOsc1.frequency.setTargetAtTime(165 + normSpeed * 40, now, 0.03);
-      this.toneOsc2.frequency.setTargetAtTime(330 + normSpeed * 80, now, 0.03);
-      this.toneFilter.type = 'lowpass';
-      this.toneFilter.frequency.setTargetAtTime(520, now, 0.04);
-      this.toneFilter.Q.setTargetAtTime(1.4, now, 0.04);
-      this.toneGain.gain.setTargetAtTime(contact * 0.055, now, 0.03);
-    }
+    this.toneOsc1.type = profile.toneOsc1Type;
+    this.toneOsc2.type = profile.toneOsc2Type;
+    this.toneOsc1.frequency.setTargetAtTime(profile.toneOsc1Freq, now, 0.035);
+    this.toneOsc2.frequency.setTargetAtTime(profile.toneOsc2Freq, now, 0.035);
+    this.toneFilter.type = profile.toneFilterType;
+    this.toneFilter.frequency.setTargetAtTime(profile.toneFilterFreq, now, 0.04);
+    this.toneFilter.Q.setTargetAtTime(profile.toneFilterQ, now, 0.04);
+    this.toneGain.gain.setTargetAtTime(profile.toneGain, now, 0.035);
   }
 
   public silenceLoop(): void {
